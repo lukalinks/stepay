@@ -16,6 +16,8 @@ import {
     Store,
     MoreHorizontal,
     BarChart3,
+    LineChart,
+    PiggyBank,
     Settings,
     X as CloseIcon,
 } from 'lucide-react';
@@ -25,7 +27,7 @@ import { DashboardWelcomeToast } from '@/components/DashboardWelcomeToast';
 import { UserAvatar } from '@/components/UserAvatar';
 import { getDisplayName } from '@/lib/user-display';
 import { BRAND } from '@/lib/brand';
-import { PAGE_META } from '@/lib/dashboard-ui';
+import { resolvePageMeta } from '@/lib/dashboard-ui';
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { WalletProvider } from '@/components/wallet/WalletProvider';
 import { DashboardWalletExtras } from '@/components/wallet/DashboardWalletExtras';
@@ -57,6 +59,13 @@ const NAV_SECTIONS: NavSection[] = [
     {
         label: 'Overview',
         items: [{ href: '/dashboard', label: 'Wallet', icon: Wallet }],
+    },
+    {
+        label: 'Invest',
+        items: [
+            { href: '/stocks', label: 'Stocks', icon: LineChart },
+            { href: '/stocks/savings', label: 'Savings', icon: PiggyBank },
+        ],
     },
     {
         label: 'Activity',
@@ -156,7 +165,13 @@ function SidebarNav({
                     )}
                     <List disablePadding sx={{ px: 1 }}>
                         {section.items.map(({ href, label, icon: Icon }) => {
-                            const active = pathname === href;
+                            const active =
+                                href === '/stocks'
+                                    ? pathname === '/stocks' ||
+                                      (pathname.startsWith('/stocks/') && !pathname.startsWith('/stocks/savings'))
+                                    : href === '/stocks/savings'
+                                      ? pathname.startsWith('/stocks/savings')
+                                      : pathname === href;
                             return (
                                 <ListItemButton
                                     key={href}
@@ -201,7 +216,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         return match?.href ?? false;
     }, [pathname]);
 
-    const pageMeta = PAGE_META[pathname] ?? { title: 'Dashboard', subtitle: '' };
+    const pageMeta = resolvePageMeta(pathname);
     const displayName = userSummary ? getDisplayName(userSummary) : 'there';
 
     useEffect(() => {

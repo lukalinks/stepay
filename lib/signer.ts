@@ -2,7 +2,7 @@ import { sql } from '@/lib/db';
 import type { DbUser } from '@/lib/db-types';
 import { decryptWalletSecret, encryptWalletSecret } from '@/lib/wallet-crypto';
 
-export type SignReason = 'send' | 'sell' | 'swap' | 'trustline' | 'export';
+export type SignReason = 'send' | 'sell' | 'swap' | 'trustline' | 'export' | 'stock' | 'savings';
 
 type UserWalletRow = Pick<DbUser, 'id' | 'wallet_secret' | 'wallet_public'> & {
     wallet_secret_enc?: string | null;

@@ -43,6 +43,7 @@ export function isAltMainHost(host: string | null | undefined): boolean {
 export function requiresCanonicalHost(pathname: string): boolean {
     return (
         pathname.startsWith('/dashboard') ||
+        pathname.startsWith('/stocks') ||
         pathname.startsWith('/admin') ||
         pathname.startsWith('/login') ||
         pathname.startsWith('/signup') ||

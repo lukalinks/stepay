@@ -14,7 +14,8 @@
     "test:fields": "node scripts/test-all-fields.mjs",
     "test:features": "node scripts/test-all-features.mjs",
     "test:security": "node scripts/test-security-fixes.mjs",
-    "test:security:integration": "node scripts/test-security-fixes.mjs --integration"
+    "test:security:integration": "node scripts/test-security-fixes.mjs --integration",
+    "test:stocks": "tsx --test lib/stocks/*.test.ts"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",
@@ -43,6 +44,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   }
 }

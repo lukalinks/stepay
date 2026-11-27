@@ -142,7 +142,7 @@ export default auth((request) => {
         return NextResponse.redirect(dest, 308);
     }
 
-    if (pathname.startsWith('/admin') || pathname.startsWith('/dashboard')) {
+    if (pathname.startsWith('/admin') || pathname.startsWith('/dashboard') || pathname.startsWith('/stocks')) {
         if (!request.auth) {
             const loginUrl = new URL('/login', `${requestBaseUrl(request)}/`);
             loginUrl.searchParams.set('next', pathname);
@@ -170,6 +170,8 @@ export const config = {
         '/auth/:path*',
         '/admin/:path*',
         '/dashboard/:path*',
+        '/stocks',
+        '/stocks/:path*',
         '/api/:path*',
         '/pay/checkout/:path*',
     ],

@@ -4,12 +4,14 @@ const SMTP_FROM =
     process.env.SMTP_USER?.trim() ||
     'Stepay <noreply@stepay.pro>';
 
-export type ConfirmAction = 'send' | 'sell' | 'swap' | 'signup' | 'admin-login' | 'wallet-restore' | 'wallet-backup-upload' | 'wallet-backup-delete' | 'wallet-export';
+export type ConfirmAction = 'send' | 'sell' | 'swap' | 'signup' | 'admin-login' | 'wallet-restore' | 'wallet-backup-upload' | 'wallet-backup-delete' | 'wallet-export' | 'stock' | 'savings';
 
 const ACTION_LABELS: Record<ConfirmAction, string> = {
     send: 'confirm a crypto send',
     sell: 'confirm a cash out',
     swap: 'confirm a swap',
+    stock: 'confirm a stock trade',
+    savings: 'confirm a USDY savings swap',
     signup: 'verify your email and create your Stepay account',
     'admin-login': 'sign in to the Stepay admin panel',
     'wallet-restore': 'restore your wallet on this device',

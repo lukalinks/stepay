@@ -121,4 +121,34 @@ export const PAGE_META: Record<string, { title: string; subtitle: string }> = {
         title: 'Merchant & API',
         subtitle: 'Payment links, embed buttons, and partner API for shops and schools.',
     },
+    '/stocks': {
+        title: 'Stocks',
+        subtitle: 'Tokenized US stocks in your Stellar wallet.',
+    },
+    '/stocks/markets': {
+        title: 'Markets',
+        subtitle: 'Live stock tokens, prices, and daily moves.',
+    },
+    '/stocks/savings': {
+        title: 'Savings',
+        subtitle: 'USDY, a yield-bearing dollar token on Stellar.',
+    },
+    '/stocks/orders': {
+        title: 'Stock orders',
+        subtitle: 'Quotes, signatures, and fills.',
+    },
 };
+
+export function resolvePageMeta(pathname: string): { title: string; subtitle: string } {
+    if (PAGE_META[pathname]) return PAGE_META[pathname];
+    if (pathname.startsWith('/stocks/savings')) return PAGE_META['/stocks/savings'];
+    if (pathname.startsWith('/stocks/markets')) return PAGE_META['/stocks/markets'];
+    if (pathname.startsWith('/stocks/orders')) return PAGE_META['/stocks/orders'];
+    if (pathname.includes('/trade')) {
+        return { title: 'Trade', subtitle: 'Review the quote, then confirm with the code from your email.' };
+    }
+    if (pathname.startsWith('/stocks/')) {
+        return { title: 'Stock', subtitle: 'Price, chart, and exposure. Not company shares.' };
+    }
+    return { title: 'Dashboard', subtitle: '' };
+}

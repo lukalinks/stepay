@@ -17,7 +17,17 @@ export type ClientPaymentPlan = {
     memo?: string;
 };
 
-export type ClientTxPlan = ClientPaymentPlan;
+export type ClientXdrPlan = {
+    action: 'xdr';
+    xdr: string;
+};
+
+export type ClientMockPlan = {
+    action: 'mock';
+    reference: string;
+};
+
+export type ClientTxPlan = ClientPaymentPlan | ClientXdrPlan | ClientMockPlan;
 
 const HORIZON_URL = 'https://horizon.stellar.org';
 
@@ -253,6 +263,24 @@ export async function clientExecutePlan(plan: ClientTxPlan, secretKey: string): 
             asset: plan.asset,
             memo: plan.memo,
         });
+    }
+    if (plan.action === 'mock') {
+        const StellarSdk = await loadStellar();
+        StellarSdk.Keypair.fromSecret(secretKey);
+        return `mock-${plan.reference}`;
+    }
+    if (plan.action === 'xdr') {
+        const StellarSdk = await loadStellar();
+        const keypair = StellarSdk.Keypair.fromSecret(secretKey);
+        const horizon = new StellarSdk.Horizon.Server(HORIZON_URL);
+        const tx = StellarSdk.TransactionBuilder.fromXDR(plan.xdr, StellarSdk.Networks.PUBLIC);
+        tx.sign(keypair);
+        try {
+            const result = await horizon.submitTransaction(tx);
+            return result.hash;
+        } catch (err) {
+            throw new Error(parseStellarError(err));
+        }
     }
     throw new Error('Unsupported transaction plan.');
 }

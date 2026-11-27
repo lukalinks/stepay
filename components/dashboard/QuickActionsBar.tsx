@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { ArrowDownLeft, ArrowDownUp, ArrowUpRight, History, Send, HandCoins } from 'lucide-react';
+import { ArrowDownLeft, ArrowDownUp, ArrowUpRight, History, LineChart, Send, HandCoins } from 'lucide-react';
 import { dash } from '@/lib/dashboard-ui';
 
 const actions = [
@@ -9,6 +9,7 @@ const actions = [
     { href: '/dashboard/request', label: 'Request', icon: HandCoins },
     { href: '/dashboard/sell', label: 'Cash Out', icon: ArrowUpRight },
     { href: '/dashboard/transactions', label: 'History', icon: History },
+    { href: '/stocks', label: 'Stocks', icon: LineChart },
 ];
 
 interface QuickActionsBarProps {
