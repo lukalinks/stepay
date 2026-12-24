@@ -72,6 +72,21 @@ function SendPageInner() {
     const minAmount = asset === 'xlm' ? 0.1 : 1;
 
     useEffect(() => {
+        const qPhone = searchParams.get('phone');
+        const qAmount = searchParams.get('amount');
+        const qAsset = searchParams.get('asset');
+        if (qPhone || qAmount) {
+            setMode('phone');
+            if (qPhone) {
+                const digits = qPhone.replace(/\D/g, '');
+                setPhone(digits.startsWith('260') && digits.length >= 12 ? digits.slice(3) : digits.replace(/^0/, ''));
+            }
+            if (qAmount) setAmount(qAmount);
+            if (qAsset === 'xlm' || qAsset === 'usdc' || qAsset === 'usdt0') setAsset(qAsset);
+        }
+    }, [searchParams]);
+
+    useEffect(() => {
         const checkout = searchParams.get('checkout');
         const pay = searchParams.get('pay');
         const request = searchParams.get('request');

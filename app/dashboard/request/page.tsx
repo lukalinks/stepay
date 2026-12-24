@@ -1,13 +1,22 @@
 'use client';
 
-import { useState } from 'react';
-import Link from 'next/link';
+import { Suspense, useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { HandCoins, Loader2, CheckCircle, Share2 } from 'lucide-react';
 import { FormError } from '@/components/dashboard/FormError';
 import { DashboardPanel } from '@/components/dashboard/DashboardPanel';
 import { dash } from '@/lib/dashboard-ui';
 
 export default function RequestMoneyPage() {
+    return (
+        <Suspense fallback={<DashboardPanel><div className={`${dash.panelPadding} py-12`} /></DashboardPanel>}>
+            <RequestMoneyPageInner />
+        </Suspense>
+    );
+}
+
+function RequestMoneyPageInner() {
+    const searchParams = useSearchParams();
     const [amount, setAmount] = useState('');
     const [asset, setAsset] = useState<'usdc' | 'xlm'>('usdc');
     const [payerPhone, setPayerPhone] = useState('');
@@ -15,6 +24,20 @@ export default function RequestMoneyPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [result, setResult] = useState<{ payUrl: string; whatsAppUrl: string } | null>(null);
+
+    useEffect(() => {
+        const qAmount = searchParams.get('amount');
+        const qPhone = searchParams.get('phone');
+        const qNote = searchParams.get('note');
+        const qAsset = searchParams.get('asset');
+        if (qAmount) setAmount(qAmount);
+        if (qPhone) {
+            const digits = qPhone.replace(/\D/g, '');
+            setPayerPhone(digits.startsWith('260') && digits.length >= 12 ? digits.slice(3) : digits.replace(/^0/, ''));
+        }
+        if (qNote) setNote(qNote.slice(0, 140));
+        if (qAsset === 'xlm' || qAsset === 'usdc') setAsset(qAsset);
+    }, [searchParams]);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();

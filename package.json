@@ -8,6 +8,8 @@
     "build:hostinger": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
+    "test": "tsx --test lib/whatsapp.test.ts lib/whatsapp-bot.test.ts",
+    "typecheck": "tsc --noEmit",
     "db:start": "node scripts/pg-start.mjs",
     "db:setup": "node scripts/setup-db.mjs",
     "db:migrate-wallets": "node scripts/migrate-wallet-secrets.mjs",
@@ -43,6 +45,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
+    "tsx": "^4.23.16",
     "typescript": "^5"
   }
 }

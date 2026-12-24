@@ -42,6 +42,7 @@ const MIGRATION_MARKERS = {
     '00015_merchant_api.sql': 'merchant_api_keys',
     '00017_signup_verifications.sql': 'signup_verifications',
     '00018_admin_otp_login.sql': 'admin_login_verifications',
+    '00029_whatsapp_bot.sql': 'whatsapp_inbound_messages',
 };
 
 loadEnvFile();

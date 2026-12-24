@@ -1,6 +1,7 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { Suspense, useState, useEffect } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { ArrowUpRight, Loader2, CheckCircle } from 'lucide-react';
 import { FormError } from '@/components/dashboard/FormError';
 import { Message } from '@/components/Message';
@@ -42,6 +43,23 @@ function toFriendlySellError(msg?: string): string {
 const DEFAULT_RATES = { xlm: { sell: 3.5 }, usdc: { sell: 25 } } as const;
 
 export default function SellPage() {
+    return (
+        <Suspense
+            fallback={
+                <DashboardPanel>
+                    <div className={`${dash.panelPadding} flex justify-center py-12`}>
+                        <Loader2 className="w-8 h-8 animate-spin text-[var(--brand-accent)]" />
+                    </div>
+                </DashboardPanel>
+            }
+        >
+            <SellPageInner />
+        </Suspense>
+    );
+}
+
+function SellPageInner() {
+    const searchParams = useSearchParams();
     const { canProceed, needsUnlock } = useRequireWalletUnlocked();
     const { market, rates: marketRates, fees, limits, fetchRates, formatFiat, hasMobileMoney, defaultOperator } = useMarketRates();
     const [asset, setAsset] = useState<'xlm' | 'usdc'>('xlm');
@@ -63,6 +81,13 @@ export default function SellPage() {
     useEffect(() => {
         setOperator(defaultOperator);
     }, [defaultOperator]);
+
+    useEffect(() => {
+        const qAmount = searchParams.get('amount');
+        const qAsset = searchParams.get('asset');
+        if (qAmount) setAmount(qAmount);
+        if (qAsset === 'xlm' || qAsset === 'usdc') setAsset(qAsset);
+    }, [searchParams]);
 
     useEffect(() => {
         const onFocus = () => fetchRates();
@@ -188,7 +213,7 @@ export default function SellPage() {
                         <div className={dash.successIcon}>
                             <CheckCircle className="w-8 h-8" />
                         </div>
-                        <h3 className="text-xl font-bold text-white mb-2">You're all set!</h3>
+                        <h3 className="text-xl font-bold text-white mb-2">You&apos;re all set!</h3>
                         <p className="text-white/55 mb-6">Your cash is on its way. {message}</p>
                         <button
                             onClick={() => { setStatus('idle'); setAmount(''); setPhone(''); setMessage(''); }}

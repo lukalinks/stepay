@@ -39,12 +39,23 @@ A "Real" application for buying and selling Stellar Lumens (XLM) using Mobile Mo
    - Set `LENCO_WEBHOOK_SECRET` in Vercel env vars: use `SHA256(LENCO_SECRET_KEY)` as hex, or the value Lenco provides.
    - **Fallback**: If the webhook is not configured, a cron job runs every 2 minutes to poll Lenco and complete approved deposits. Set `CRON_SECRET` (e.g. `openssl rand -hex 32`) in Vercel to secure the cron endpoint.
 
-5. **Environment Variables**
+5. **WhatsApp bot** (optional)
+   - Webhook URL: `https://<your-domain>/api/hooks/whatsapp` (production: `https://stepay.pro/api/hooks/whatsapp`).
+   - Set `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_VERIFY_TOKEN`, and `WHATSAPP_APP_SECRET`.
+   - Apply `db/migrations/00029_whatsapp_bot.sql`. Full setup: [`docs/whatsapp-bot.md`](docs/whatsapp-bot.md).
+
+6. **Environment Variables**
    Copy [`env.example`](env.example) to `.env` and fill in values.
 
-6. **Run Development Server**
+7. **Run Development Server**
    ```bash
    npm run dev
+   ```
+
+8. **Tests**
+   ```bash
+   npm test
+   npm run typecheck
    ```
 
 ## Features implemented
@@ -55,3 +66,4 @@ A "Real" application for buying and selling Stellar Lumens (XLM) using Mobile Mo
 - **Backend Services**: Robust wrappers for Lenco and Stellar SDK.
 - **Database**: PostgreSQL (users, transactions, platform settings) with direct access via [`postgres`](https://github.com/porsager/postgres).
 - **Auth**: [Auth.js](https://authjs.dev/) (NextAuth v5) with credentials and JWT sessions.
+- **WhatsApp bot**: Balance, history, pay links, money requests, and signed send/cash-out deep links via Meta Cloud API.
