@@ -42,7 +42,7 @@ A "Real" application for buying and selling Stellar Lumens (XLM) using Mobile Mo
 5. **WhatsApp bot** (optional)
    - Webhook URL: `https://<your-domain>/api/hooks/whatsapp` (production: `https://stepay.pro/api/hooks/whatsapp`).
    - Set `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_VERIFY_TOKEN`, and `WHATSAPP_APP_SECRET`.
-   - Apply `db/migrations/00029_whatsapp_bot.sql` and `00030_whatsapp_pin.sql`. Full setup: [`docs/whatsapp-bot.md`](docs/whatsapp-bot.md).
+   - Apply `db/migrations/00029_whatsapp_bot.sql`, `00030_whatsapp_pin.sql`, and `00031_whatsapp_locks.sql`. Full setup: [`docs/whatsapp-bot.md`](docs/whatsapp-bot.md).
 
 6. **Environment Variables**
    Copy [`env.example`](env.example) to `.env` and fill in values.

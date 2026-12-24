@@ -18,6 +18,9 @@ export async function createWhatsAppUser(opts: {
     pin: string;
 }): Promise<{ userId: string; walletPublic: string; claimed: number }> {
     const email = opts.email.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new Error('Enter a valid email address.');
+    }
     const access = await canSignupWithEmail(email);
     if (!access.allowed) {
         throw new Error(
@@ -75,7 +78,12 @@ export async function createWhatsAppUser(opts: {
         RETURNING id
     `;
     const userId = String((inserted[0] as { id: string }).id);
-    await storeEncryptedWalletSecret(userId, pair.secretKey);
+    try {
+        await storeEncryptedWalletSecret(userId, pair.secretKey);
+    } catch (err) {
+        await sql`DELETE FROM users WHERE id = ${userId}`;
+        throw err;
+    }
 
     if (access.invite) {
         await sql`

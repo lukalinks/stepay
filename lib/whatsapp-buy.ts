@@ -22,6 +22,9 @@ export async function createWhatsAppBuy(opts: {
     if (!marketSupportsPayment(market.countryCode, 'mobile_money')) {
         throw new Error('Mobile money deposits are not available in your country yet.');
     }
+    if (!Number.isFinite(opts.amountZmw) || opts.amountZmw <= 0) {
+        throw new Error('Enter a valid deposit amount.');
+    }
     if (!isValidPhoneForMarket(opts.phone, market.countryCode)) {
         throw new Error('Enter a valid mobile money number.');
     }

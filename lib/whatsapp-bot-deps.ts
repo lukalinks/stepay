@@ -16,6 +16,12 @@ import { createWhatsAppBuy } from '@/lib/whatsapp-buy';
 import { createWhatsAppUser, enableWhatsAppSigningWithPassword, userCanWhatsAppSign, userHasCloudBackup } from '@/lib/whatsapp-account';
 import { setWhatsAppPin, verifyWhatsAppPin } from '@/lib/whatsapp-pin';
 import { idleSession, parseSessionPayload, type WhatsAppSession } from '@/lib/whatsapp-session';
+import { withWhatsAppPhoneLock } from '@/lib/whatsapp-lock';
+import { friendlyWhatsAppError, logWhatsAppDiagnostic } from '@/lib/whatsapp-errors';
+import { validateSend } from '@/lib/operations/send';
+import { validateSell } from '@/lib/operations/sell';
+import { validateSwap } from '@/lib/operations/swap';
+import { hashConfirmCode } from '@/lib/wallet-crypto';
 import type { BotUser, PendingClaim, WhatsAppBotDeps } from '@/lib/whatsapp-bot';
 import {
     markWhatsAppMessageRead,
@@ -117,7 +123,8 @@ async function claimMessageId(messageId: string, fromPhone: string): Promise<boo
         return inserted.length > 0;
     } catch (err) {
         console.error('[whatsapp-bot] dedupe insert failed:', err instanceof Error ? err.message : 'unknown');
-        return true;
+        // Fail closed: never execute bot logic if we cannot prove this message id is new.
+        return false;
     }
 }
 
@@ -238,22 +245,48 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
             const payload = opts.address
                 ? { mode: 'address' as const, to: opts.address, amount: opts.amount, asset: opts.asset }
                 : { mode: 'phone' as const, phone: opts.phone, amount: opts.amount, asset: opts.asset };
-            return executeSend(opts.userId, payload, { intentId: `wa-${Date.now()}`, request: waRequest() });
+            try {
+                await validateSend(opts.userId, payload);
+                return await executeSend(opts.userId, payload, { intentId: `wa-${Date.now()}`, request: waRequest() });
+            } catch (err) {
+                logWhatsAppDiagnostic('send', err, { userId: opts.userId });
+                throw new Error(friendlyWhatsAppError(err));
+            }
         },
         async executeCashout(opts) {
-            const result = await executeSell(
-                opts.userId,
-                { amount: opts.amount, asset: opts.asset, phone: opts.phone, operator: opts.operator },
-                { intentId: `wa-${Date.now()}`, request: waRequest() }
-            );
-            return { message: result.message, txHash: result.txHash };
+            try {
+                await validateSell(opts.userId, {
+                    amount: opts.amount,
+                    asset: opts.asset,
+                    phone: opts.phone,
+                    operator: opts.operator,
+                });
+                const result = await executeSell(
+                    opts.userId,
+                    { amount: opts.amount, asset: opts.asset, phone: opts.phone, operator: opts.operator },
+                    { intentId: `wa-${Date.now()}`, request: waRequest() }
+                );
+                return { message: result.message, txHash: result.txHash };
+            } catch (err) {
+                logWhatsAppDiagnostic('cashout', err, { userId: opts.userId });
+                throw new Error(friendlyWhatsAppError(err));
+            }
         },
         async executeSwap(opts) {
+            try {
+                await validateSwap(opts.userId, { from: opts.from, to: opts.to, amount: opts.amount });
+            } catch (err) {
+                logWhatsAppDiagnostic('swap-validate', err, { userId: opts.userId });
+                throw new Error(friendlyWhatsAppError(err));
+            }
             const result = await executeSwap(
                 opts.userId,
                 { from: opts.from, to: opts.to, amount: opts.amount },
                 { intentId: `wa-${Date.now()}`, request: waRequest() }
-            );
+            ).catch((err) => {
+                logWhatsAppDiagnostic('swap', err, { userId: opts.userId });
+                throw new Error(friendlyWhatsAppError(err));
+            });
             const message =
                 result && typeof result === 'object' && 'message' in result
                     ? String((result as { message?: string }).message || 'Swap complete.')
@@ -265,9 +298,15 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
             return { message, txHash };
         },
         async executeBuy(opts) {
-            const result = await createWhatsAppBuy(opts);
-            return { message: result.message, reference: result.reference };
+            try {
+                const result = await createWhatsAppBuy(opts);
+                return { message: result.message, reference: result.reference };
+            } catch (err) {
+                logWhatsAppDiagnostic('buy', err, { userId: opts.userId });
+                throw new Error(friendlyWhatsAppError(err));
+            }
         },
+        withPhoneLock: (phone, fn) => withWhatsAppPhoneLock(phone, fn),
         claimPending: (userId) => autoClaimPendingForUser(userId),
         async startSignupOtp(email) {
             const { signupId, confirmCode } = await createSignupVerification(email, `Wa${Date.now()}!pinxx`, 'ZM');
@@ -275,17 +314,22 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
             return { signupId };
         },
         async verifySignupOtp(signupId, code) {
-            // OTP is consumed later when the wallet public key exists; stash by verifying hash only.
             const rows = await sql`SELECT confirm_code_hash, expires_at, attempts FROM signup_verifications WHERE id = ${signupId} LIMIT 1`;
             const row = rows[0] as { confirm_code_hash?: string; expires_at?: string; attempts?: number } | undefined;
             if (!row) throw new Error('Verification request not found. Start signup again.');
             if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+                await sql`DELETE FROM signup_verifications WHERE id = ${signupId}`;
                 throw new Error('Verification code expired. Send *start* to try again.');
             }
-            const { hashConfirmCode } = await import('@/lib/wallet-crypto');
             const [salt, expected] = String(row.confirm_code_hash || '').split('|');
             const normalized = code.replace(/\D/g, '');
-            if (!salt || !expected || hashConfirmCode(normalized, salt) !== expected) {
+            if (normalized.length !== 6 || !salt || !expected || hashConfirmCode(normalized, salt) !== expected) {
+                const attempts = Number(row.attempts ?? 0) + 1;
+                if (attempts >= 5) {
+                    await sql`DELETE FROM signup_verifications WHERE id = ${signupId}`;
+                    throw new Error('Too many incorrect codes. Send *start* to try again.');
+                }
+                await sql`UPDATE signup_verifications SET attempts = ${attempts} WHERE id = ${signupId}`;
                 throw new Error('Incorrect verification code.');
             }
         },

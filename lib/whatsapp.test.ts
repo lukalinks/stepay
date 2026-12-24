@@ -1,7 +1,10 @@
 import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
-import { isWhatsAppRecipient, toWhatsAppRecipient } from './whatsapp';
+import { clampWhatsAppText, isWhatsAppRecipient, toWhatsAppRecipient } from './whatsapp';
+import { parseStellarAmount, parseZmwAmount } from './whatsapp-amount';
+import { parseSessionPayload } from './whatsapp-session';
+import { friendlyWhatsAppError } from './whatsapp-errors';
 import {
     extractWhatsAppMessages,
     inboundCommandText,
@@ -28,8 +31,11 @@ afterEach(() => {
 describe('WhatsApp recipient normalization', () => {
     it('keeps Zambian numbers on the existing 260XXXXXXXXX form', () => {
         assert.equal(toWhatsAppRecipient('0971234567'), '260971234567');
+        assert.equal(toWhatsAppRecipient('971234567'), '260971234567');
         assert.equal(toWhatsAppRecipient('+260971234567'), '260971234567');
         assert.equal(toWhatsAppRecipient('260971234567'), '260971234567');
+        assert.equal(toWhatsAppRecipient('097-123-4567'), '260971234567');
+        assert.equal(toWhatsAppRecipient('+260 97 123 4567'), '260971234567');
         assert.equal(isWhatsAppRecipient('0971234567'), true);
     });
 
@@ -61,6 +67,37 @@ describe('webhook signature validation', () => {
     it('skips verification when WHATSAPP_APP_SECRET is unset', () => {
         delete process.env.WHATSAPP_APP_SECRET;
         assert.equal(verifyWhatsAppSignature('{}', null), true);
+    });
+});
+
+describe('amount, session, clamp, and error helpers', () => {
+    it('rejects NaN, zero, negative, and over-precise Stellar amounts', () => {
+        assert.equal(parseStellarAmount('10', 'usdc'), 10);
+        assert.equal(parseStellarAmount('0', 'usdc'), null);
+        assert.equal(parseStellarAmount('-5', 'usdc'), null);
+        assert.equal(parseStellarAmount('1.12345678', 'usdc'), null);
+        assert.equal(parseZmwAmount('50'), 50);
+        assert.equal(parseZmwAmount('0'), null);
+    });
+
+    it('expires stale sessions', () => {
+        const expired = parseSessionPayload(
+            'send',
+            JSON.stringify({ flow: 'send', step: 'pin', params: {}, expiresAt: Date.now() - 10 }),
+            new Date(Date.now() - 9 * 60 * 1000)
+        );
+        assert.equal(expired.flow, 'idle');
+    });
+
+    it('clamps Meta field lengths', () => {
+        assert.equal(clampWhatsAppText('abcdefghijklmnopqrstuvwxyz', 20).length, 20);
+        assert.equal(clampWhatsAppText('x'.repeat(5000), 4096).length, 4096);
+    });
+
+    it('maps Horizon and trustline failures to friendly copy', () => {
+        assert.match(friendlyWhatsAppError(new Error('Horizon timeout')), /Stellar network is busy/);
+        assert.match(friendlyWhatsAppError(new Error('Enable USDC trustline')), /USDC is not enabled/);
+        assert.doesNotMatch(friendlyWhatsAppError(new Error('wallet secret SABCDEF')), /SABCDEF/);
     });
 });
 

@@ -28,7 +28,9 @@ WALLET_ENCRYPTION_KEY=             # encrypts server-side signing secrets
 DATABASE_URL=
 ```
 
-Apply `db/migrations/00029_whatsapp_bot.sql` and `00030_whatsapp_pin.sql`.
+Apply `db/migrations/00029_whatsapp_bot.sql`, `00030_whatsapp_pin.sql`, and `00031_whatsapp_locks.sql`.
+
+`WHATSAPP_APP_SECRET` is required in production. Unsigned or badly signed POSTs are rejected. Each Meta `messages[].id` is claimed in Postgres before any bot logic runs. A per-phone lock serializes rapid messages so a confirmed PIN cannot be replayed.
 
 ## Session state machine
 

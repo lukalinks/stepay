@@ -37,6 +37,11 @@ export async function POST(req: Request) {
     const rawBody = await req.text();
     const signature = req.headers.get('x-hub-signature-256');
 
+    if (process.env.NODE_ENV === 'production' && !whatsAppSignatureRequired()) {
+        console.error('[whatsapp] WHATSAPP_APP_SECRET is required in production');
+        return NextResponse.json({ error: 'Webhook not configured' }, { status: 401 });
+    }
+
     if (whatsAppSignatureRequired() && !verifyWhatsAppSignature(rawBody, signature)) {
         return NextResponse.json({ error: 'Invalid signature' }, { status: 401 });
     }
@@ -47,6 +52,9 @@ export async function POST(req: Request) {
 
     try {
         const payload = parseWhatsAppWebhookPayload(rawBody);
+        if (!payload || typeof payload !== 'object') {
+            return NextResponse.json({ ok: true });
+        }
         await processWhatsAppWebhookPayload(payload, createProductionWhatsAppBotDeps());
     } catch (err) {
         console.error('[whatsapp] webhook handler error:', err instanceof Error ? err.message : 'unknown');

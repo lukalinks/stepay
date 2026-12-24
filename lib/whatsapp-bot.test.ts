@@ -37,6 +37,8 @@ function createMockDeps(opts?: {
     claims?: PendingClaim[];
     pinOk?: boolean;
     pinLocked?: boolean;
+    sendError?: string;
+    horizonError?: string;
 }): {
     deps: WhatsAppBotDeps;
     sent: Sent[];
@@ -88,7 +90,9 @@ function createMockDeps(opts?: {
             return { payUrl: `https://stepay.pro/pay/request/${input.amount}` };
         },
         async getSession(phone) {
-            return sessions.get(phone) ?? idleSession();
+            const current = sessions.get(phone);
+            if (!current || current.expiresAt < Date.now() || current.flow === 'idle') return idleSession();
+            return current;
         },
         async setSession(phone, session) {
             sessions.set(phone, session);
@@ -125,6 +129,7 @@ function createMockDeps(opts?: {
             actions.push('enable-sign');
         },
         async executeSend(input) {
+            if (opts?.sendError) throw new Error(opts.sendError);
             actions.push(`send:${input.amount}:${input.phone || input.address}`);
             return { txHash: 'abc123hashvalue', pendingClaim: input.phone === '0970001112', claimUrl: 'https://stepay.pro/claim/tok' };
         },
@@ -157,6 +162,9 @@ function createMockDeps(opts?: {
         },
         async canSignupEmail() {
             return true;
+        },
+        async withPhoneLock(_phone, fn) {
+            return fn();
         },
     };
 
@@ -314,6 +322,62 @@ describe('onboarding, claims, and idempotency', () => {
         assert.ok(actions.includes('signup:chanda@example.com'));
         assert.match(bodies(sent), /Claimed 1 pending transfer/);
         assert.doesNotMatch(bodies(sent), /1234/);
+    });
+
+    it('does not execute a confirmed PIN twice', async () => {
+        const { deps, actions } = createMockDeps();
+        await say(deps, 'replay-1', 'send 10 0970001112');
+        await say(deps, 'replay-2', '1234');
+        await say(deps, 'replay-3', '1234');
+        assert.deepEqual(actions, ['send:10:0970001112']);
+    });
+
+    it('replies to unsupported media instead of ignoring it', async () => {
+        const { deps, sent } = createMockDeps();
+        const result = await handleWhatsAppInboundMessage(
+            { id: 'img-1', from: '260971234567', type: 'image' },
+            deps
+        );
+        assert.equal(result, 'handled');
+        assert.match(bodies(sent), /only read text/);
+    });
+
+    it('rejects invalid send amounts before asking for a PIN', async () => {
+        const { deps, sent, sessions } = createMockDeps();
+        await say(deps, 'amt-1', 'send');
+        await say(deps, 'amt-2', 'usdc');
+        await say(deps, 'amt-3', '0970001112');
+        await say(deps, 'amt-4', '0');
+        assert.match(bodies(sent), /valid USDC amount/);
+        assert.equal(sessions.get('260971234567')?.step, 'amount');
+    });
+
+    it('surfaces insufficient balance without executing twice', async () => {
+        const { deps, sent, actions } = createMockDeps({ sendError: 'Insufficient USDC balance. You have 1.' });
+        await say(deps, 'bal-1', 'send 10 0970001112');
+        await say(deps, 'bal-2', '1234');
+        assert.equal(actions.length, 0);
+        assert.match(bodies(sent), /Insufficient USDC/);
+    });
+
+    it('recovers from a Horizon-style failure and clears the session', async () => {
+        const { deps, sent, sessions } = createMockDeps({ sendError: 'Horizon timeout' });
+        await say(deps, 'hz-1', 'send 10 0970001112');
+        await say(deps, 'hz-2', '1234');
+        assert.match(bodies(sent), /Stellar network is busy|Horizon timeout|try again/i);
+        assert.equal(sessions.get('260971234567')?.flow, 'idle');
+    });
+
+    it('treats an expired session as idle', async () => {
+        const { deps, sent, sessions } = createMockDeps();
+        sessions.set('260971234567', {
+            flow: 'send',
+            step: 'pin',
+            params: { amount: '10', phone: '0970001112', asset: 'usdc' },
+            expiresAt: Date.now() - 1000,
+        });
+        await say(deps, 'exp-1', '1234');
+        assert.doesNotMatch(bodies(sent), /Sent 10/);
     });
 
     it('does not reply twice for the same Meta message id', async () => {

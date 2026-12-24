@@ -60,7 +60,11 @@ export function whatsAppSignatureRequired(): boolean {
 }
 
 export function parseWhatsAppWebhookPayload(rawBody: string): WhatsAppWebhookPayload {
-    return JSON.parse(rawBody) as WhatsAppWebhookPayload;
+    const parsed = JSON.parse(rawBody) as unknown;
+    if (!parsed || typeof parsed !== 'object') {
+        throw new Error('Invalid webhook payload');
+    }
+    return parsed as WhatsAppWebhookPayload;
 }
 
 export function extractWhatsAppMessages(payload: WhatsAppWebhookPayload): WhatsAppInboundMessage[] {

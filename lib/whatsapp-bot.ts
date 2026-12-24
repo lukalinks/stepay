@@ -18,14 +18,15 @@ import {
     type WhatsAppWebhookPayload,
 } from '@/lib/whatsapp-webhook';
 import { isValidZambianPhone } from '@/lib/phone';
-import { parsePositiveDecimal } from '@/lib/parse-amount';
 import {
     freshSession,
     idleSession,
     isCancelText,
     type WhatsAppSession,
 } from '@/lib/whatsapp-session';
-import { normalizeWhatsAppPin } from '@/lib/whatsapp-pin';
+import { hashWhatsAppPin, normalizeWhatsAppPin, verifyWhatsAppPinHash } from '@/lib/whatsapp-pin';
+import { isValidEmail, parseStellarAmount, parseZmwAmount } from '@/lib/whatsapp-amount';
+import { friendlyWhatsAppError, logWhatsAppDiagnostic } from '@/lib/whatsapp-errors';
 
 export type { BotAsset };
 
@@ -145,6 +146,7 @@ export type WhatsAppBotDeps = {
         pin: string;
     }) => Promise<{ userId: string; claimed: number }>;
     canSignupEmail: (email: string) => Promise<boolean>;
+    withPhoneLock?: <T>(phone: string, fn: () => Promise<T>) => Promise<T | 'busy'>;
 };
 
 const CANCEL_HINT = 'Send *cancel* or *menu* to stop.';
@@ -214,6 +216,10 @@ async function handlePinFailure(deps: WhatsAppBotDeps, to: string, result: PinVe
     await deps.sendText(to, `Incorrect PIN. ${result.remaining ?? 0} attempt${result.remaining === 1 ? '' : 's'} left.`);
 }
 
+async function consumeSession(deps: WhatsAppBotDeps, to: string): Promise<void> {
+    await deps.setSession(to, idleSession());
+}
+
 async function executeConfirmed(
     deps: WhatsAppBotDeps,
     to: string,
@@ -221,6 +227,7 @@ async function executeConfirmed(
     session: WhatsAppSession
 ): Promise<void> {
     const p = session.params;
+    await consumeSession(deps, to);
     try {
         if (session.flow === 'send') {
             const result = await deps.executeSend({
@@ -230,7 +237,6 @@ async function executeConfirmed(
                 phone: p.phone,
                 address: p.address,
             });
-            await deps.setSession(to, idleSession());
             if (result.pendingClaim && result.claimUrl) {
                 await deps.sendText(
                     to,
@@ -249,7 +255,6 @@ async function executeConfirmed(
                 phone: p.phone || user.phoneNumber || to,
                 operator: (p.operator as 'mtn' | 'airtel' | 'zamtel') || 'mtn',
             });
-            await deps.setSession(to, idleSession());
             await deps.sendText(to, result.message);
             return;
         }
@@ -260,21 +265,19 @@ async function executeConfirmed(
                 from: (p.from as BotAsset) || 'usdc',
                 to: (p.to as BotAsset) || 'xlm',
             });
-            await deps.setSession(to, idleSession());
             await deps.sendText(to, result.message);
             return;
         }
         if (session.flow === 'claim') {
             const claimed = await deps.claimPending(user.id);
-            await deps.setSession(to, idleSession());
             await deps.sendText(
                 to,
                 claimed ? `Claimed ${claimed} transfer${claimed === 1 ? '' : 's'} into your wallet.` : 'No pending transfers to claim.'
             );
         }
     } catch (err) {
-        await deps.setSession(to, idleSession());
-        await deps.sendText(to, err instanceof Error ? err.message : 'Could not complete that payment.');
+        logWhatsAppDiagnostic('execute', err, { flow: session.flow });
+        await deps.sendText(to, friendlyWhatsAppError(err));
     }
 }
 
@@ -306,14 +309,14 @@ async function continueSend(deps: WhatsAppBotDeps, to: string, user: BotUser, se
         return;
     }
     if (session.step === 'amount') {
-        const amount = parsePositiveDecimal(text);
+        const asset = (params.asset as BotAsset) || 'usdc';
+        const amount = parseStellarAmount(text, asset);
         if (amount == null) {
-            await deps.sendText(to, 'Enter a valid amount.');
+            await deps.sendText(to, asset === 'usdc' ? 'Enter a valid USDC amount (minimum 1, max 7 decimals).' : 'Enter a valid XLM amount (minimum 0.1, max 7 decimals).');
             return;
         }
         params.amount = String(amount);
         const rates = await deps.getRates();
-        const asset = (params.asset as BotAsset) || 'usdc';
         const zmw = (amount * (asset === 'usdc' ? rates.usdcSell : rates.xlmSell)).toFixed(2);
         const dest = params.address || params.phone || '';
         await askPin(
@@ -335,9 +338,10 @@ async function continueSend(deps: WhatsAppBotDeps, to: string, user: BotUser, se
 async function continueCashout(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
     const params = { ...session.params };
     if (session.step === 'amount') {
-        const amount = parsePositiveDecimal(text);
+        const assetForAmount = (params.asset as BotAsset) || 'usdc';
+        const amount = parseStellarAmount(text, assetForAmount);
         if (amount == null) {
-            await deps.sendText(to, 'Enter the USDC or XLM amount to cash out.');
+            await deps.sendText(to, 'Enter a valid USDC or XLM amount to cash out.');
             return;
         }
         params.amount = String(amount);
@@ -379,7 +383,10 @@ async function continueCashout(deps: WhatsAppBotDeps, to: string, user: BotUser,
 async function continueBuy(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
     const params = { ...session.params };
     if (session.step === 'amount') {
-        const amount = parsePositiveDecimal(text.replace(/zmw/i, '').trim());
+        const wantsCrypto = /usdc|xlm/i.test(text);
+        const amount = wantsCrypto
+            ? parseStellarAmount(text.replace(/usdc|xlm/gi, '').trim(), /xlm/i.test(text) ? 'xlm' : 'usdc')
+            : parseZmwAmount(text);
         if (amount == null) {
             await deps.sendText(to, 'Enter the ZMW amount to pay, e.g. 50. Or *10 usdc* to buy 10 USDC.');
             return;
@@ -410,6 +417,10 @@ async function continueBuy(deps: WhatsAppBotDeps, to: string, user: BotUser, ses
     }
     if (session.step === 'phone') {
         const phone = /^me$/i.test(text) ? user.phoneNumber || to : text;
+        if (phone.replace(/\D/g, '').length < 9) {
+            await deps.sendText(to, 'Enter a valid mobile money number.');
+            return;
+        }
         params.phone = phone;
         await deps.setSession(to, freshSession('buy', 'confirm', params));
         await deps.sendButtons(
@@ -423,6 +434,7 @@ async function continueBuy(deps: WhatsAppBotDeps, to: string, user: BotUser, ses
         return;
     }
     if (session.step === 'confirm' && (/^(yes|confirm|ok)$/i.test(text) || text === 'confirm_yes')) {
+        await consumeSession(deps, to);
         try {
             const result = await deps.executeBuy({
                 userId: user.id,
@@ -431,11 +443,10 @@ async function continueBuy(deps: WhatsAppBotDeps, to: string, user: BotUser, ses
                 operator: (params.operator as 'mtn' | 'airtel' | 'zamtel') || 'mtn',
                 asset: (params.asset as BotAsset) || 'usdc',
             });
-            await deps.setSession(to, idleSession());
             await deps.sendText(to, `${result.message}\nRef: ${result.reference}`);
         } catch (err) {
-            await deps.setSession(to, idleSession());
-            await deps.sendText(to, err instanceof Error ? err.message : 'Could not start the deposit.');
+            logWhatsAppDiagnostic('buy-confirm', err);
+            await deps.sendText(to, friendlyWhatsAppError(err));
         }
     }
 }
@@ -458,7 +469,7 @@ async function continueSwap(deps: WhatsAppBotDeps, to: string, session: WhatsApp
         return;
     }
     if (session.step === 'amount') {
-        const amount = parsePositiveDecimal(text);
+        const amount = parseStellarAmount(text, (params.from as BotAsset) || 'usdc');
         if (amount == null) {
             await deps.sendText(to, 'Enter a valid amount.');
             return;
@@ -488,7 +499,7 @@ async function continueOnboard(deps: WhatsAppBotDeps, to: string, session: Whats
         return;
     }
     if (session.step === 'email') {
-        if (!text.includes('@')) {
+        if (!isValidEmail(text)) {
             await deps.sendText(to, 'Enter a valid email address.');
             return;
         }
@@ -526,32 +537,35 @@ async function continueOnboard(deps: WhatsAppBotDeps, to: string, session: Whats
             return;
         }
         params.pinSet = '1';
-        await deps.setSession(to, freshSession('onboard', 'pin_confirm', { ...params, pin }));
+        const pinHash = await hashWhatsAppPin(pin);
+        await deps.setSession(to, freshSession('onboard', 'pin_confirm', { ...params, pinHash }));
         await deps.sendText(to, 'Enter the same PIN again to confirm.');
         return;
     }
     if (session.step === 'pin_confirm') {
-        if (text.trim() !== params.pin) {
+        const confirmPin = normalizeWhatsAppPin(text);
+        const matches = confirmPin && params.pinHash ? await verifyWhatsAppPinHash(confirmPin, params.pinHash) : false;
+        if (!matches || !confirmPin) {
             await deps.setSession(to, freshSession('onboard', 'pin', { name: params.name, email: params.email, signupId: params.signupId }));
             await deps.sendText(to, 'PINs did not match. Choose a 4–6 digit PIN again.');
             return;
         }
+        await consumeSession(deps, to);
         try {
             const created = await deps.createAccount({
                 phone: to,
                 fullName: params.name || 'Stepay user',
                 email: params.email || '',
-                pin: params.pin || '',
+                pin: confirmPin,
             });
-            await deps.setSession(to, idleSession());
             const claimed =
                 created.claimed > 0
                     ? `\nClaimed ${created.claimed} pending transfer${created.claimed === 1 ? '' : 's'} into your new wallet.`
                     : '';
             await deps.sendText(to, `Your Stepay wallet is ready.${claimed}\nSend *menu* to get started.`);
         } catch (err) {
-            await deps.setSession(to, idleSession());
-            await deps.sendText(to, err instanceof Error ? err.message : 'Could not create the account.');
+            logWhatsAppDiagnostic('signup', err);
+            await deps.sendText(to, friendlyWhatsAppError(err));
         }
     }
 }
@@ -563,17 +577,22 @@ async function continuePinFlow(deps: WhatsAppBotDeps, to: string, user: BotUser,
             await deps.sendText(to, 'PIN must be 4–6 digits.');
             return;
         }
-        await deps.setSession(to, freshSession('pin', 'confirm_new', { pin }));
+        const pinHash = await hashWhatsAppPin(pin);
+        await deps.setSession(to, freshSession('pin', 'confirm_new', { pinHash }));
         await deps.sendText(to, 'Enter the same PIN again.');
         return;
     }
     if (session.step === 'confirm_new') {
-        if (text.trim() !== session.params.pin) {
+        const confirmPin = normalizeWhatsAppPin(text);
+        const matches = confirmPin && session.params.pinHash
+            ? await verifyWhatsAppPinHash(confirmPin, session.params.pinHash)
+            : false;
+        if (!matches || !confirmPin) {
             await deps.setSession(to, freshSession('pin', 'new'));
             await deps.sendText(to, 'PINs did not match. Enter a new 4–6 digit PIN.');
             return;
         }
-        await deps.setPin(user.id, session.params.pin || '');
+        await deps.setPin(user.id, confirmPin);
         await deps.setSession(to, idleSession());
         await deps.sendText(to, 'WhatsApp PIN saved. You can send, cash out, and swap from this chat.');
         return;
@@ -660,8 +679,8 @@ async function startRequest(deps: WhatsAppBotDeps, to: string, user: BotUser, cm
         await deps.sendText(to, `Reply with amount and phone, e.g. *10 0971234567 lunch*.\n${CANCEL_HINT}`);
         return;
     }
-    if (asset === 'usdc' && cmd.amount < 1) {
-        await deps.sendText(to, 'Minimum request is 1 USDC.');
+    if (parseStellarAmount(cmd.amount, asset) == null) {
+        await deps.sendText(to, asset === 'usdc' ? 'Minimum request is 1 USDC.' : 'Minimum request is 0.1 XLM.');
         return;
     }
     const created = await deps.createMoneyRequest({
@@ -856,49 +875,67 @@ export async function handleWhatsAppInboundMessage(
     const messageId = msg.id?.trim();
     const from = msg.from?.trim();
     if (!messageId || !from) return 'ignored';
-    if (msg.type !== 'text' && msg.type !== 'interactive') return 'ignored';
 
     const claimed = await deps.claimMessageId(messageId, from);
     if (!claimed) return 'duplicate';
 
-    try {
-        await deps.markRead(messageId);
-    } catch {
-        // non-fatal
-    }
-
-    if (deps.checkRateLimit) {
-        const allowed = await deps.checkRateLimit(from);
-        if (!allowed) {
-            await deps.sendText(from, 'Please wait a moment before sending more commands.');
-            return 'handled';
-        }
-    }
-
-    const text = inboundCommandText(msg);
-    if (!text) {
-        await deps.sendText(from, 'Send *menu* to see what I can do.');
-        return 'handled';
-    }
-
-    try {
-        const session = await deps.getSession(from);
-        const user = await deps.findUserByPhone(from);
-        if (!user) {
-            await handleUnregistered(deps, from, text, session);
-            return 'handled';
-        }
-        await handleRegistered(deps, from, user, text, session);
-        return 'handled';
-    } catch (err) {
-        console.error('[whatsapp-bot] handler error:', err instanceof Error ? err.message : 'unknown');
+    const run = async (): Promise<'handled'> => {
         try {
-            await deps.sendText(from, 'Something went wrong. Please try again, or send *menu*.');
+            await deps.markRead(messageId);
         } catch {
-            // ignore
+            // non-fatal
         }
-        return 'handled';
+
+        if (deps.checkRateLimit) {
+            const allowed = await deps.checkRateLimit(from);
+            if (!allowed) {
+                await deps.sendText(from, 'Please wait a moment before sending more commands.');
+                return 'handled';
+            }
+        }
+
+        if (msg.type !== 'text' && msg.type !== 'interactive') {
+            await deps.sendText(from, 'I can only read text and menu taps. Send *menu* to continue.');
+            return 'handled';
+        }
+
+        const text = inboundCommandText(msg);
+        if (!text) {
+            await deps.sendText(from, 'Send *menu* to see what I can do.');
+            return 'handled';
+        }
+
+        try {
+            const session = await deps.getSession(from);
+            const user = await deps.findUserByPhone(from);
+            if (!user) {
+                await handleUnregistered(deps, from, text, session);
+                return 'handled';
+            }
+            await handleRegistered(deps, from, user, text, session);
+            return 'handled';
+        } catch (err) {
+            logWhatsAppDiagnostic('handler', err, { from });
+            try {
+                await deps.setSession(from, idleSession());
+                await deps.sendText(from, 'Something went wrong. Please try again, or send *menu*.');
+            } catch {
+                // ignore
+            }
+            return 'handled';
+        }
+    };
+
+    if (deps.withPhoneLock) {
+        const result = await deps.withPhoneLock(from, run);
+        if (result === 'busy') {
+            await deps.sendText(from, 'Still processing your last message. Please wait a moment.');
+            return 'handled';
+        }
+        return result;
     }
+
+    return run();
 }
 
 export async function processWhatsAppWebhookPayload(

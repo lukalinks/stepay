@@ -92,22 +92,22 @@ export async function verifyWhatsAppPin(userId: string, pin: string): Promise<Pi
         return { ok: true };
     }
 
-    const failed = state.failed + 1;
+    const lockedUntil = new Date(Date.now() + WHATSAPP_PIN_LOCK_MS).toISOString();
+    const updated = await sql`
+        UPDATE users
+        SET whatsapp_pin_failed = whatsapp_pin_failed + 1,
+            whatsapp_pin_locked_until = CASE
+                WHEN whatsapp_pin_failed + 1 >= ${WHATSAPP_PIN_MAX_FAILURES} THEN ${lockedUntil}::timestamptz
+                ELSE whatsapp_pin_locked_until
+            END,
+            updated_at = NOW()
+        WHERE id = ${userId}
+        RETURNING whatsapp_pin_failed, whatsapp_pin_locked_until
+    `;
+    const row = updated[0] as { whatsapp_pin_failed?: number; whatsapp_pin_locked_until?: string | Date | null } | undefined;
+    const failed = Number(row?.whatsapp_pin_failed ?? state.failed + 1);
     if (failed >= WHATSAPP_PIN_MAX_FAILURES) {
-        const lockedUntil = new Date(Date.now() + WHATSAPP_PIN_LOCK_MS).toISOString();
-        await sql`
-            UPDATE users
-            SET whatsapp_pin_failed = ${failed},
-                whatsapp_pin_locked_until = ${lockedUntil},
-                updated_at = NOW()
-            WHERE id = ${userId}
-        `;
         return { ok: false, reason: 'locked', retryAfterSec: Math.ceil(WHATSAPP_PIN_LOCK_MS / 1000) };
     }
-
-    await sql`
-        UPDATE users SET whatsapp_pin_failed = ${failed}, updated_at = NOW()
-        WHERE id = ${userId}
-    `;
     return { ok: false, reason: 'invalid', remaining: WHATSAPP_PIN_MAX_FAILURES - failed };
 }

@@ -51,30 +51,44 @@ function graphCredentials(): { token: string; phoneNumberId: string } | null {
     return { token, phoneNumberId };
 }
 
+export function clampWhatsAppText(value: string, max: number): string {
+    return value.trim().slice(0, max);
+}
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableGraphStatus(status: number): boolean {
+    return status === 429 || status >= 500;
+}
+
 async function postWhatsAppMessage(payload: Record<string, unknown>): Promise<boolean> {
     const creds = graphCredentials();
     if (!creds) return false;
 
-    try {
-        const res = await fetch(`${GRAPH_API}/${creds.phoneNumberId}/messages`, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${creds.token}`,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payload),
-        });
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const res = await fetch(`${GRAPH_API}/${creds.phoneNumberId}/messages`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${creds.token}`,
+                    'Content-Type': 'application/json',
+                },
+                body: JSON.stringify(payload),
+            });
 
-        if (!res.ok) {
+            if (res.ok) return true;
             const errBody = await res.text().catch(() => '');
-            console.error('[whatsapp] send failed:', res.status, errBody.slice(0, 500));
-            return false;
+            console.error('[whatsapp] send failed:', res.status, errBody.slice(0, 300));
+            if (!isRetryableGraphStatus(res.status) || attempt === 2) return false;
+        } catch (err) {
+            console.error('[whatsapp] send error:', err instanceof Error ? err.message : 'unknown');
+            if (attempt === 2) return false;
         }
-        return true;
-    } catch (err) {
-        console.error('[whatsapp] send error:', err instanceof Error ? err.message : 'unknown');
-        return false;
+        await sleep(300 * 2 ** attempt);
     }
+    return false;
 }
 
 /**
@@ -146,7 +160,7 @@ export async function sendWhatsAppTextMessage(opts: {
         console.warn('[whatsapp] invalid text recipient');
         return false;
     }
-    const body = opts.body.trim().slice(0, 4096);
+    const body = clampWhatsAppText(opts.body, 4096);
     if (!body) return false;
 
     return postWhatsAppMessage({
@@ -174,12 +188,12 @@ export async function sendWhatsAppInteractiveButtons(opts: {
         .slice(0, 3)
         .map((b) => ({
             type: 'reply' as const,
-            reply: { id: b.id.slice(0, 256), title: b.title.trim().slice(0, 20) },
+            reply: { id: clampWhatsAppText(b.id, 256), title: clampWhatsAppText(b.title, 20) },
         }))
         .filter((b) => b.reply.id && b.reply.title);
     if (!buttons.length) return false;
 
-    const body = opts.body.trim().slice(0, 1024);
+    const body = clampWhatsAppText(opts.body, 1024);
     if (!body) return false;
 
     return postWhatsAppMessage({
@@ -190,7 +204,7 @@ export async function sendWhatsAppInteractiveButtons(opts: {
         interactive: {
             type: 'button',
             body: { text: body },
-            ...(opts.footer?.trim() ? { footer: { text: opts.footer.trim().slice(0, 60) } } : {}),
+            ...(opts.footer?.trim() ? { footer: { text: clampWhatsAppText(opts.footer, 60) } } : {}),
             action: { buttons },
         },
     });
@@ -213,15 +227,15 @@ export async function sendWhatsAppInteractiveList(opts: {
     const rows = opts.rows
         .slice(0, 10)
         .map((row) => ({
-            id: row.id.slice(0, 200),
-            title: row.title.trim().slice(0, 24),
-            ...(row.description?.trim() ? { description: row.description.trim().slice(0, 72) } : {}),
+            id: clampWhatsAppText(row.id, 200),
+            title: clampWhatsAppText(row.title, 24),
+            ...(row.description?.trim() ? { description: clampWhatsAppText(row.description, 72) } : {}),
         }))
         .filter((row) => row.id && row.title);
     if (!rows.length) return false;
 
-    const body = opts.body.trim().slice(0, 1024);
-    const button = opts.button.trim().slice(0, 20);
+    const body = clampWhatsAppText(opts.body, 1024);
+    const button = clampWhatsAppText(opts.button, 20);
     if (!body || !button) return false;
 
     return postWhatsAppMessage({
@@ -232,12 +246,12 @@ export async function sendWhatsAppInteractiveList(opts: {
         interactive: {
             type: 'list',
             body: { text: body },
-            ...(opts.footer?.trim() ? { footer: { text: opts.footer.trim().slice(0, 60) } } : {}),
+            ...(opts.footer?.trim() ? { footer: { text: clampWhatsAppText(opts.footer, 60) } } : {}),
             action: {
                 button,
                 sections: [
                     {
-                        title: (opts.sectionTitle ?? 'Stepay').trim().slice(0, 24),
+                        title: clampWhatsAppText(opts.sectionTitle ?? 'Stepay', 24),
                         rows,
                     },
                 ],

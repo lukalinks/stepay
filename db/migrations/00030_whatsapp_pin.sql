@@ -7,3 +7,6 @@ ALTER TABLE users
 
 ALTER TABLE whatsapp_bot_sessions
   ADD COLUMN IF NOT EXISTS payload_json TEXT;
+
+CREATE INDEX IF NOT EXISTS idx_whatsapp_bot_sessions_updated
+  ON whatsapp_bot_sessions (updated_at DESC);
