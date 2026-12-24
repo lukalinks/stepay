@@ -1,4 +1,4 @@
--- WhatsApp bot: inbound dedupe + short-lived conversation state
+-- WhatsApp bot: inbound dedupe, conversation state, and PIN-gated signing
 
 CREATE TABLE IF NOT EXISTS whatsapp_inbound_messages (
   message_id TEXT PRIMARY KEY,
@@ -15,3 +15,8 @@ CREATE TABLE IF NOT EXISTS whatsapp_bot_sessions (
   payload_json TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS whatsapp_pin_hash TEXT,
+  ADD COLUMN IF NOT EXISTS whatsapp_pin_failed INT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS whatsapp_pin_locked_until TIMESTAMPTZ;

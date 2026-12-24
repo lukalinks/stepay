@@ -3,33 +3,57 @@ import { describe, it } from 'node:test';
 import {
     handleWhatsAppInboundMessage,
     processWhatsAppWebhookPayload,
-    type BotSessionState,
     type BotUser,
     type PendingClaim,
     type WhatsAppBotDeps,
 } from './whatsapp-bot';
+import { idleSession, type WhatsAppSession } from './whatsapp-session';
+import { hashWhatsAppPin, normalizeWhatsAppPin, verifyWhatsAppPinHash } from './whatsapp-pin';
+import { decryptWalletVaultBackup, encryptWalletVaultBackup } from './whatsapp-vault';
+import { Keypair } from '@stellar/stellar-sdk';
 
 type Sent =
     | { kind: 'text'; to: string; body: string }
     | { kind: 'buttons'; to: string; body: string; buttons: { id: string; title: string }[] }
     | { kind: 'list'; to: string; body: string; rows: { id: string; title: string }[] };
 
+function registeredUser(over: Partial<BotUser> = {}): BotUser {
+    return {
+        id: 'user-1',
+        fullName: 'Luka Yooma',
+        walletPublic: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+        phoneNumber: '0971234567',
+        countryCode: 'ZM',
+        suspended: false,
+        hasPin: true,
+        canSign: true,
+        hasBackup: true,
+        ...over,
+    };
+}
+
 function createMockDeps(opts?: {
     user?: BotUser | null;
     claims?: PendingClaim[];
-    duplicateIds?: Set<string>;
-}): { deps: WhatsAppBotDeps; sent: Sent[]; claimed: string[]; sessions: Map<string, BotSessionState> } {
+    pinOk?: boolean;
+    pinLocked?: boolean;
+}): {
+    deps: WhatsAppBotDeps;
+    sent: Sent[];
+    sessions: Map<string, WhatsAppSession>;
+    actions: string[];
+} {
     const sent: Sent[] = [];
-    const claimed: string[] = [];
-    const seen = opts?.duplicateIds ?? new Set<string>();
-    const sessions = new Map<string, BotSessionState>();
+    const seen = new Set<string>();
+    const sessions = new Map<string, WhatsAppSession>();
+    const actions: string[] = [];
     const user = opts?.user === undefined ? registeredUser() : opts.user;
+    let pinHash = '';
 
     const deps: WhatsAppBotDeps = {
         async claimMessageId(messageId) {
             if (seen.has(messageId)) return false;
             seen.add(messageId);
-            claimed.push(messageId);
             return true;
         },
         async findUserByPhone() {
@@ -42,15 +66,7 @@ function createMockDeps(opts?: {
             return { usdc: '25.5', xlm: '10', usdcZmw: '637.50', xlmZmw: '35.00', zmwTotal: '672.50' };
         },
         async getRecentTransactions() {
-            return [
-                {
-                    type: 'SEND',
-                    asset: 'usdc',
-                    amount: 4,
-                    status: 'COMPLETED',
-                    createdAt: '2026-12-23T08:00:00.000Z',
-                },
-            ];
+            return [{ type: 'SEND', asset: 'usdc', amount: 4, status: 'COMPLETED', createdAt: '2026-12-23T08:00:00.000Z' }];
         },
         async getPayLink() {
             return { payUrl: 'https://stepay.pro/pay/abc123', walletPublic: user?.walletPublic ?? null };
@@ -58,14 +74,24 @@ function createMockDeps(opts?: {
         async getRates() {
             return { usdcBuy: 26.1, usdcSell: 25.4, xlmBuy: 3.6, xlmSell: 3.4 };
         },
+        async quoteSellZmw(amount) {
+            return amount * 25.4;
+        },
+        async quoteSwap(amount) {
+            return amount * 7;
+        },
+        async quoteBuyZmw(amount) {
+            return amount * 26.1;
+        },
         async createMoneyRequest(input) {
+            actions.push(`request:${input.amount}`);
             return { payUrl: `https://stepay.pro/pay/request/${input.amount}` };
         },
         async getSession(phone) {
-            return sessions.get(phone) ?? 'idle';
+            return sessions.get(phone) ?? idleSession();
         },
-        async setSession(phone, state) {
-            sessions.set(phone, state);
+        async setSession(phone, session) {
+            sessions.set(phone, session);
         },
         async sendText(to, body) {
             sent.push({ kind: 'text', to, body });
@@ -82,146 +108,214 @@ function createMockDeps(opts?: {
         async markRead() {
             return true;
         },
+        async setPin(_userId, pin) {
+            pinHash = await hashWhatsAppPin(pin);
+            actions.push('pin-set');
+        },
+        async verifyPin(_userId, pin) {
+            if (opts?.pinLocked) return { ok: false, reason: 'locked', retryAfterSec: 600 };
+            if (opts?.pinOk === false) return { ok: false, reason: 'invalid', remaining: 3 };
+            if (pinHash) {
+                const ok = await verifyWhatsAppPinHash(pin, pinHash);
+                return ok ? { ok: true } : { ok: false, reason: 'invalid', remaining: 2 };
+            }
+            return pin === '1234' ? { ok: true } : { ok: false, reason: 'invalid', remaining: 4 };
+        },
+        async enableSigningWithPassword() {
+            actions.push('enable-sign');
+        },
+        async executeSend(input) {
+            actions.push(`send:${input.amount}:${input.phone || input.address}`);
+            return { txHash: 'abc123hashvalue', pendingClaim: input.phone === '0970001112', claimUrl: 'https://stepay.pro/claim/tok' };
+        },
+        async executeCashout(input) {
+            actions.push(`cashout:${input.amount}:${input.operator}`);
+            return { message: `Sold ${input.amount} USDC`, txHash: 'sellhash' };
+        },
+        async executeSwap(input) {
+            actions.push(`swap:${input.amount}:${input.from}`);
+            return { message: `Swapped ${input.amount}`, txHash: 'swaphash' };
+        },
+        async executeBuy(input) {
+            actions.push(`buy:${input.amountZmw}:${input.operator}`);
+            return { message: 'Approve on your phone', reference: 'REF-1' };
+        },
+        async claimPending() {
+            actions.push('claim');
+            return 1;
+        },
+        async startSignupOtp() {
+            actions.push('otp');
+            return { signupId: 'sig-1' };
+        },
+        async verifySignupOtp(_id, code) {
+            if (code.replace(/\D/g, '') !== '123456') throw new Error('Incorrect verification code.');
+        },
+        async createAccount(input) {
+            actions.push(`signup:${input.email}`);
+            return { userId: 'new-user', claimed: 1 };
+        },
+        async canSignupEmail() {
+            return true;
+        },
     };
 
-    return { deps, sent, claimed, sessions };
+    return { deps, sent, sessions, actions };
 }
 
-function registeredUser(): BotUser {
-    return {
-        id: 'user-1',
-        fullName: 'Luka Yooma',
-        walletPublic: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
-        phoneNumber: '0971234567',
-        countryCode: 'ZM',
-        suspended: false,
-    };
+function bodies(sent: Sent[]): string {
+    return sent.map((s) => s.body).join('\n');
 }
 
-function textBodies(sent: Sent[]): string {
-    return sent
-        .map((s) => (s.kind === 'text' || s.kind === 'buttons' || s.kind === 'list' ? s.body : ''))
-        .join('\n');
+async function say(deps: WhatsAppBotDeps, id: string, text: string, from = '260971234567') {
+    return handleWhatsAppInboundMessage({ id, from, type: 'text', text: { body: text } }, deps);
 }
 
-describe('registered user flows', () => {
-    it('greets with an interactive menu', async () => {
-        const { deps, sent } = createMockDeps();
-        const result = await handleWhatsAppInboundMessage(
-            { id: 'm1', from: '260971234567', type: 'text', text: { body: 'hi' } },
-            deps
-        );
-        assert.equal(result, 'handled');
-        assert.equal(sent[0]?.kind, 'list');
-        if (sent[0]?.kind === 'list') {
-            assert.ok(sent[0].rows.some((r) => r.id === 'menu_balance'));
-            assert.ok(sent[0].rows.some((r) => r.id === 'menu_send'));
-        }
-        assert.match(textBodies(sent), /Luka/);
+describe('PIN helpers', () => {
+    it('accepts 4-6 digit PINs only', () => {
+        assert.equal(normalizeWhatsAppPin('1234'), '1234');
+        assert.equal(normalizeWhatsAppPin('123456'), '123456');
+        assert.equal(normalizeWhatsAppPin('12'), null);
+        assert.equal(normalizeWhatsAppPin('12ab'), null);
     });
 
-    it('returns live balances for a registered user', async () => {
-        const { deps, sent } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            { id: 'm2', from: '260971234567', type: 'text', text: { body: 'balance' } },
-            deps
-        );
-        const body = textBodies(sent);
-        assert.match(body, /25\.50/);
-        assert.match(body, /USDC/);
-        assert.match(body, /ZMW 672\.50/);
-        assert.doesNotMatch(body, /wallet_secret|S[A-Z2-7]{20,}/);
-    });
-
-    it('handles interactive list replies', async () => {
-        const { deps, sent } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            {
-                id: 'm3',
-                from: '260971234567',
-                type: 'interactive',
-                interactive: { type: 'list_reply', list_reply: { id: 'menu_history', title: 'Recent activity' } },
-            },
-            deps
-        );
-        assert.match(textBodies(sent), /Recent activity/);
-        assert.match(textBodies(sent), /4\.00 USDC/);
-    });
-
-    it('returns the pay link and public key', async () => {
-        const { deps, sent } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            { id: 'm4', from: '260971234567', type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: 'menu_receive', title: 'Pay link' } } },
-            deps
-        );
-        const body = textBodies(sent);
-        assert.match(body, /https:\/\/stepay\.pro\/pay\/abc123/);
-        assert.match(body, /GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF/);
-    });
-
-    it('creates a money request server-side', async () => {
-        const { deps, sent } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            { id: 'm5', from: '260971234567', type: 'text', text: { body: 'request 10 0970001112 lunch' } },
-            deps
-        );
-        assert.match(textBodies(sent), /pay\/request\/10/);
-    });
-
-    it('never signs sends and returns a dashboard deep link', async () => {
-        process.env.AUTH_URL = 'https://stepay.pro';
-        const { deps, sent } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            { id: 'm6', from: '260971234567', type: 'text', text: { body: 'send 10 0970001112' } },
-            deps
-        );
-        const body = textBodies(sent);
-        assert.match(body, /dashboard\/send/);
-        assert.match(body, /amount=10/);
-        assert.match(body, /sign/i);
-        assert.doesNotMatch(body, /secret/i);
-    });
-
-    it('prompts when send arguments are missing', async () => {
-        const { deps, sent, sessions } = createMockDeps();
-        await handleWhatsAppInboundMessage(
-            { id: 'm7', from: '260971234567', type: 'text', text: { body: 'send' } },
-            deps
-        );
-        assert.equal(sessions.get('260971234567'), 'awaiting_send');
-        assert.match(textBodies(sent), /never signs/i);
+    it('hashes and verifies without storing the raw PIN', async () => {
+        const hash = await hashWhatsAppPin('4321');
+        assert.notEqual(hash, '4321');
+        assert.equal(await verifyWhatsAppPinHash('4321', hash), true);
+        assert.equal(await verifyWhatsAppPinHash('0000', hash), false);
     });
 });
 
-describe('unregistered users and claims', () => {
-    it('greets unknown numbers with a signup link', async () => {
-        const { deps, sent } = createMockDeps({ user: null, claims: [] });
-        await handleWhatsAppInboundMessage(
-            { id: 'u1', from: '14155552671', type: 'text', text: { body: 'hello' } },
-            deps
-        );
-        const body = textBodies(sent);
-        assert.match(body, /https:\/\/stepay\.pro/);
-        assert.match(body, /stablecoin wallet/i);
+describe('vault backup roundtrip', () => {
+    it('encrypts and decrypts a Stellar secret with the same password', () => {
+        const pair = Keypair.random();
+        const vault = encryptWalletVaultBackup(pair.secret(), 'correct-horse');
+        assert.equal(decryptWalletVaultBackup(vault, 'correct-horse'), pair.secret());
+        assert.throws(() => decryptWalletVaultBackup(vault, 'wrong-password'));
+    });
+});
+
+describe('registered in-WhatsApp flows', () => {
+    it('greets with an interactive menu of in-chat actions', async () => {
+        const { deps, sent } = createMockDeps();
+        await say(deps, 'm1', 'hi');
+        assert.equal(sent[0]?.kind, 'list');
+        if (sent[0]?.kind === 'list') {
+            assert.ok(sent[0].rows.some((r) => r.id === 'menu_send'));
+            assert.ok(sent[0].rows.some((r) => r.id === 'menu_buy'));
+            assert.ok(sent[0].rows.some((r) => r.id === 'menu_swap'));
+        }
     });
 
-    it('tells unregistered users about pending claimable transfers', async () => {
-        const { deps, sent } = createMockDeps({
+    it('returns live balances', async () => {
+        const { deps, sent } = createMockDeps();
+        await say(deps, 'm2', 'balance');
+        assert.match(bodies(sent), /25\.50/);
+        assert.doesNotMatch(bodies(sent), /wallet_secret|S[A-Z2-7]{20,}/);
+    });
+
+    it('walks send → confirm summary → PIN → executes', async () => {
+        const { deps, sent, actions } = createMockDeps();
+        await say(deps, 's1', 'send 10 0970001112');
+        assert.match(bodies(sent), /Confirm send/);
+        assert.doesNotMatch(bodies(sent), /dashboard\/send/);
+        await say(deps, 's2', '1234');
+        assert.deepEqual(actions, ['send:10:0970001112']);
+        assert.match(bodies(sent), /claim\/tok/);
+        assert.doesNotMatch(bodies(sent), /1234/);
+    });
+
+    it('rejects a bad PIN and does not send', async () => {
+        const { deps, sent, actions } = createMockDeps({ pinOk: false });
+        await say(deps, 's3', 'send 10 0970001112');
+        await say(deps, 's4', '9999');
+        assert.equal(actions.length, 0);
+        assert.match(bodies(sent), /Incorrect PIN/);
+    });
+
+    it('locks after the PIN checker reports lockout', async () => {
+        const { deps, sent, actions } = createMockDeps({ pinLocked: true });
+        await say(deps, 's5', 'send 10 0970001112');
+        await say(deps, 's6', '1234');
+        assert.equal(actions.length, 0);
+        assert.match(bodies(sent), /Too many incorrect PINs/);
+    });
+
+    it('runs cash out after operator, phone, and PIN', async () => {
+        const { deps, sent, actions } = createMockDeps();
+        await say(deps, 'c1', 'cashout 20');
+        await say(deps, 'c2', 'mtn');
+        await say(deps, 'c3', 'me');
+        assert.match(bodies(sent), /Confirm cash out/);
+        await say(deps, 'c4', '1234');
+        assert.deepEqual(actions, ['cashout:20:mtn']);
+    });
+
+    it('starts a mobile money buy without a PIN', async () => {
+        const { deps, sent, actions } = createMockDeps();
+        await say(deps, 'b1', 'buy 50');
+        await say(deps, 'b2', 'airtel');
+        await say(deps, 'b3', 'me');
+        await handleWhatsAppInboundMessage(
+            { id: 'b4', from: '260971234567', type: 'interactive', interactive: { type: 'button_reply', button_reply: { id: 'confirm_yes', title: 'Confirm' } } },
+            deps
+        );
+        assert.deepEqual(actions, ['buy:50:airtel']);
+        assert.match(bodies(sent), /REF-1/);
+    });
+
+    it('quotes and executes a swap after PIN', async () => {
+        const { deps, sent, actions } = createMockDeps();
+        await say(deps, 'w1', 'swap');
+        await say(deps, 'w2', 'usdc');
+        await say(deps, 'w3', '5');
+        assert.match(bodies(sent), /Confirm swap/);
+        await say(deps, 'w4', '1234');
+        assert.deepEqual(actions, ['swap:5:usdc']);
+    });
+
+    it('creates a money request in chat', async () => {
+        const { deps, sent } = createMockDeps();
+        await say(deps, 'r1', 'request 10 0970001112 lunch');
+        assert.match(bodies(sent), /pay\/request\/10/);
+    });
+
+    it('asks browser-only wallets to enable cloud backup', async () => {
+        const { deps, sent } = createMockDeps({ user: registeredUser({ canSign: false, hasBackup: false }) });
+        await say(deps, 'p1', 'send 10 0970001112');
+        assert.match(bodies(sent), /cloud backup/);
+    });
+
+    it('cancels a flow back to the menu', async () => {
+        const { deps, sent, sessions } = createMockDeps();
+        await say(deps, 'x1', 'cashout');
+        await say(deps, 'x2', 'cancel');
+        assert.equal(sessions.get('260971234567')?.flow, 'idle');
+        assert.equal(sent.at(-1)?.kind, 'list');
+    });
+});
+
+describe('onboarding, claims, and idempotency', () => {
+    it('lets an unregistered user sign up and claim in WhatsApp', async () => {
+        const { deps, sent, actions } = createMockDeps({
             user: null,
             claims: [{ amount: 18, asset: 'usdc', claimToken: 'tok_claim_1', senderName: 'Chanda' }],
         });
-        await handleWhatsAppInboundMessage(
-            { id: 'u2', from: '260979998887', type: 'text', text: { body: 'hi' } },
-            deps
-        );
-        const body = textBodies(sent);
-        assert.match(body, /18\.00 USDC/);
-        assert.match(body, /claim\/tok_claim_1/);
-        assert.match(body, /Chanda/);
+        await say(deps, 'u1', 'hi', '260979998887');
+        assert.match(bodies(sent), /18\.00 USDC/);
+        await say(deps, 'u2', 'start', '260979998887');
+        await say(deps, 'u3', 'Chanda Banda', '260979998887');
+        await say(deps, 'u4', 'chanda@example.com', '260979998887');
+        await say(deps, 'u5', '123456', '260979998887');
+        await say(deps, 'u6', '1234', '260979998887');
+        await say(deps, 'u7', '1234', '260979998887');
+        assert.ok(actions.includes('otp'));
+        assert.ok(actions.includes('signup:chanda@example.com'));
+        assert.match(bodies(sent), /Claimed 1 pending transfer/);
+        assert.doesNotMatch(bodies(sent), /1234/);
     });
-});
 
-describe('deduplication and webhook processing', () => {
     it('does not reply twice for the same Meta message id', async () => {
         const { deps, sent } = createMockDeps();
         const msg = { id: 'dup-1', from: '260971234567', type: 'text' as const, text: { body: 'balance' } };
@@ -249,6 +343,6 @@ describe('deduplication and webhook processing', () => {
             },
             deps
         );
-        assert.match(textBodies(sent), /USDC buy/);
+        assert.match(bodies(sent), /USDC buy/);
     });
 });

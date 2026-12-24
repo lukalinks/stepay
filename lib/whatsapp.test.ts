@@ -105,6 +105,12 @@ describe('command parsing', () => {
         assert.equal(parseWhatsAppCommand('activity').name, 'history');
         assert.equal(parseWhatsAppCommand('link').name, 'receive');
         assert.equal(parseWhatsAppCommand('rates').name, 'rates');
+        assert.equal(parseWhatsAppCommand('buy').name, 'buy');
+        assert.equal(parseWhatsAppCommand('swap').name, 'swap');
+        assert.equal(parseWhatsAppCommand('claim').name, 'claim');
+        assert.equal(parseWhatsAppCommand('pin').name, 'pin');
+        assert.equal(parseWhatsAppCommand('start').name, 'start');
+        assert.equal(parseWhatsAppCommand('cancel').name, 'cancel');
     });
 
     it('parses request, send, and cashout arguments', () => {
@@ -119,6 +125,9 @@ describe('command parsing', () => {
         assert.equal(send.amount, 5.5);
         assert.equal(send.asset, 'usdc');
         assert.equal(send.phone, '+260971234567');
+
+        const sendAddr = parseWhatsAppCommand('send 2 GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
+        assert.equal(sendAddr.address, 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
 
         const cash = parseWhatsAppCommand('cashout 20 xlm');
         assert.equal(cash.name, 'cashout');

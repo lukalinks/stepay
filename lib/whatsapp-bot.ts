@@ -1,16 +1,13 @@
 import {
     MENU_LIST_ROWS,
-    appOrigin,
-    cashoutDeepLink,
-    claimDeepLink,
+    OPERATOR_BUTTONS,
     formatCryptoAmount,
     formatHistoryLine,
+    looksLikeStellarAddress,
+    operatorFromReply,
     parseWhatsAppCommand,
     publicSignupUrl,
-    requestDeepLink,
-    sendDeepLink,
     type BotAsset,
-    type BotSessionState,
     type ParsedBotCommand,
 } from '@/lib/whatsapp-commands';
 import {
@@ -21,8 +18,16 @@ import {
     type WhatsAppWebhookPayload,
 } from '@/lib/whatsapp-webhook';
 import { isValidZambianPhone } from '@/lib/phone';
+import { parsePositiveDecimal } from '@/lib/parse-amount';
+import {
+    freshSession,
+    idleSession,
+    isCancelText,
+    type WhatsAppSession,
+} from '@/lib/whatsapp-session';
+import { normalizeWhatsAppPin } from '@/lib/whatsapp-pin';
 
-export type { BotAsset, BotSessionState };
+export type { BotAsset };
 
 export type BotUser = {
     id: string;
@@ -31,6 +36,9 @@ export type BotUser = {
     phoneNumber: string | null;
     countryCode: string | null;
     suspended: boolean;
+    hasPin: boolean;
+    canSign: boolean;
+    hasBackup: boolean;
 };
 
 export type PendingClaim = {
@@ -63,6 +71,10 @@ export type BotRates = {
     xlmSell: number;
 };
 
+export type PinVerifyResult =
+    | { ok: true }
+    | { ok: false; reason: 'missing' | 'locked' | 'invalid'; retryAfterSec?: number; remaining?: number };
+
 export type WhatsAppBotDeps = {
     claimMessageId: (messageId: string, fromPhone: string) => Promise<boolean>;
     findUserByPhone: (fromPhone: string) => Promise<BotUser | null>;
@@ -71,6 +83,9 @@ export type WhatsAppBotDeps = {
     getRecentTransactions: (userId: string, limit: number) => Promise<BotTx[]>;
     getPayLink: (userId: string) => Promise<{ payUrl: string; walletPublic: string | null }>;
     getRates: () => Promise<BotRates>;
+    quoteSellZmw: (amount: number, asset: BotAsset) => Promise<number>;
+    quoteSwap: (amount: number, from: BotAsset, to: BotAsset) => Promise<number>;
+    quoteBuyZmw: (amountCrypto: number, asset: BotAsset) => Promise<number>;
     createMoneyRequest: (opts: {
         requesterId: string;
         amount: number;
@@ -78,8 +93,8 @@ export type WhatsAppBotDeps = {
         payerPhone?: string;
         note?: string;
     }) => Promise<{ payUrl: string }>;
-    getSession: (phone: string) => Promise<BotSessionState>;
-    setSession: (phone: string, state: BotSessionState) => Promise<void>;
+    getSession: (phone: string) => Promise<WhatsAppSession>;
+    setSession: (phone: string, session: WhatsAppSession) => Promise<void>;
     sendText: (to: string, body: string) => Promise<boolean>;
     sendButtons: (to: string, body: string, buttons: { id: string; title: string }[]) => Promise<boolean>;
     sendList: (
@@ -90,9 +105,49 @@ export type WhatsAppBotDeps = {
     ) => Promise<boolean>;
     markRead: (messageId: string) => Promise<boolean>;
     checkRateLimit?: (phone: string) => Promise<boolean>;
+    setPin: (userId: string, pin: string) => Promise<void>;
+    verifyPin: (userId: string, pin: string) => Promise<PinVerifyResult>;
+    enableSigningWithPassword: (userId: string, password: string) => Promise<void>;
+    executeSend: (opts: {
+        userId: string;
+        amount: number;
+        asset: BotAsset;
+        phone?: string;
+        address?: string;
+    }) => Promise<{ txHash: string; claimUrl?: string; pendingClaim?: boolean }>;
+    executeCashout: (opts: {
+        userId: string;
+        amount: number;
+        asset: BotAsset;
+        phone: string;
+        operator: 'mtn' | 'airtel' | 'zamtel';
+    }) => Promise<{ message: string; txHash?: string }>;
+    executeSwap: (opts: {
+        userId: string;
+        amount: number;
+        from: BotAsset;
+        to: BotAsset;
+    }) => Promise<{ message: string; txHash?: string }>;
+    executeBuy: (opts: {
+        userId: string;
+        amountZmw: number;
+        phone: string;
+        operator: 'mtn' | 'airtel' | 'zamtel';
+        asset: BotAsset;
+    }) => Promise<{ message: string; reference: string }>;
+    claimPending: (userId: string) => Promise<number>;
+    startSignupOtp: (email: string) => Promise<{ signupId: string }>;
+    verifySignupOtp: (signupId: string, code: string) => Promise<void>;
+    createAccount: (opts: {
+        phone: string;
+        fullName: string;
+        email: string;
+        pin: string;
+    }) => Promise<{ userId: string; claimed: number }>;
+    canSignupEmail: (email: string) => Promise<boolean>;
 };
 
-const SESSION_TTL_NOTE = 'Reply with the details, or send *menu* to cancel.';
+const CANCEL_HINT = 'Send *cancel* or *menu* to stop.';
 
 function firstName(user: BotUser): string {
     const name = user.fullName?.trim();
@@ -100,244 +155,698 @@ function firstName(user: BotUser): string {
     return name.split(/\s+/)[0] || 'there';
 }
 
-function greetingName(user: BotUser | null): string {
-    return user ? firstName(user) : 'there';
-}
-
 async function sendMenu(deps: WhatsAppBotDeps, to: string, user: BotUser | null): Promise<void> {
     const hello = user
-        ? `Hi ${greetingName(user)} — I'm the Stepay assistant. Check balances, share your pay link, or open the app to send and cash out.`
-        : `Hi — Stepay lets you hold USDC, send by phone, and cash out in Zambia.`;
+        ? `Hi ${firstName(user)} — you can send, buy, cash out, swap, and claim right here in WhatsApp. Money moves only after you confirm and enter your PIN.`
+        : `Hi — Stepay is a USDC wallet for Zambia. Sign up here, or claim money waiting for this number.`;
     const listed = await deps.sendList(to, hello, 'Open menu', [...MENU_LIST_ROWS]);
     if (!listed) {
         await deps.sendButtons(to, hello, [
             { id: 'menu_balance', title: 'Balance' },
-            { id: 'menu_receive', title: 'Pay link' },
-            { id: 'menu_help', title: 'Help' },
+            { id: 'menu_send', title: 'Send' },
+            { id: 'menu_buy', title: 'Buy' },
         ]);
-        await deps.sendText(
-            to,
-            [
-                'Commands:',
-                '• *balance* — wallet balances',
-                '• *history* — last 5 transactions',
-                '• *receive* — your pay link',
-                '• *rates* — USDC/ZMW rates',
-                '• *request 10 097xxxxxxx* — request money',
-                '• *send 10 097xxxxxxx* — open send in the app',
-                '• *cashout* — open cash out in the app',
-            ].join('\n')
-        );
     }
 }
 
-async function handleUnregistered(
-    deps: WhatsAppBotDeps,
-    to: string,
-    claims: PendingClaim[]
-): Promise<void> {
-    if (claims.length) {
-        const lines = claims.slice(0, 5).map((c) => {
-            const from = c.senderName?.trim() || 'Someone';
-            return `• ${from} sent you ${formatCryptoAmount(c.amount, c.asset)} ${c.asset.toUpperCase()}\n  Claim: ${claimDeepLink(c.claimToken)}`;
-        });
-        const totalHint =
-            claims.length === 1
-                ? 'You have money waiting on Stepay.'
-                : `You have ${claims.length} transfers waiting on Stepay.`;
+async function requirePinReady(deps: WhatsAppBotDeps, to: string, user: BotUser): Promise<boolean> {
+    if (!user.hasPin) {
+        await deps.setSession(to, freshSession('pin', 'set'));
+        await deps.sendText(to, `Set a 4–6 digit WhatsApp PIN first. Reply with the PIN now.\n${CANCEL_HINT}`);
+        return false;
+    }
+    if (!user.canSign) {
+        if (user.hasBackup) {
+            await deps.setSession(to, freshSession('enable_sign', 'password'));
+            await deps.sendText(
+                to,
+                `To move money in WhatsApp, unlock your cloud wallet once with your Stepay account password. Reply with that password.\n${CANCEL_HINT}`
+            );
+            return false;
+        }
         await deps.sendText(
             to,
-            `${totalHint}\n\n${lines.join('\n\n')}\n\nSign up with this phone number at ${publicSignupUrl()} to claim.`
+            'This wallet only lives in your browser, so WhatsApp cannot sign yet. Open https://stepay.pro, turn on cloud backup, then send *pin* here.'
         );
+        return false;
+    }
+    return true;
+}
+
+async function askPin(deps: WhatsAppBotDeps, to: string, session: WhatsAppSession, summary: string): Promise<void> {
+    await deps.setSession(to, { ...session, step: 'pin', expiresAt: Date.now() + 8 * 60 * 1000 });
+    await deps.sendButtons(to, `${summary}\n\nReply with your WhatsApp PIN to confirm. ${CANCEL_HINT}`, [
+        { id: 'cancel', title: 'Cancel' },
+    ]);
+}
+
+async function handlePinFailure(deps: WhatsAppBotDeps, to: string, result: PinVerifyResult): Promise<void> {
+    if (result.ok) return;
+    if (result.reason === 'locked') {
+        const mins = Math.ceil((result.retryAfterSec ?? 900) / 60);
+        await deps.sendText(to, `Too many incorrect PINs. Try again in about ${mins} minute${mins === 1 ? '' : 's'}.`);
         return;
     }
-
-    await deps.sendText(
-        to,
-        `Hi — Stepay is a stablecoin wallet for USDC on Stellar, with mobile money cash-in and cash-out in Zambia.\n\nCreate your account: ${publicSignupUrl()}\n\nIf someone sent you money, use the claim link they shared.`
-    );
+    if (result.reason === 'missing') {
+        await deps.sendText(to, 'No WhatsApp PIN is set. Send *pin* to create one.');
+        return;
+    }
+    await deps.sendText(to, `Incorrect PIN. ${result.remaining ?? 0} attempt${result.remaining === 1 ? '' : 's'} left.`);
 }
 
-async function handleRegisteredCommand(
+async function executeConfirmed(
     deps: WhatsAppBotDeps,
     to: string,
     user: BotUser,
-    cmd: ParsedBotCommand
+    session: WhatsAppSession
+): Promise<void> {
+    const p = session.params;
+    try {
+        if (session.flow === 'send') {
+            const result = await deps.executeSend({
+                userId: user.id,
+                amount: Number(p.amount),
+                asset: (p.asset as BotAsset) || 'usdc',
+                phone: p.phone,
+                address: p.address,
+            });
+            await deps.setSession(to, idleSession());
+            if (result.pendingClaim && result.claimUrl) {
+                await deps.sendText(
+                    to,
+                    `Sent ${p.amount} ${(p.asset || 'usdc').toUpperCase()}. They are not on Stepay yet — claim link:\n${result.claimUrl}`
+                );
+            } else {
+                await deps.sendText(to, `Sent ${p.amount} ${(p.asset || 'usdc').toUpperCase()}. Ref: ${result.txHash.slice(0, 12)}`);
+            }
+            return;
+        }
+        if (session.flow === 'cashout') {
+            const result = await deps.executeCashout({
+                userId: user.id,
+                amount: Number(p.amount),
+                asset: (p.asset as BotAsset) || 'usdc',
+                phone: p.phone || user.phoneNumber || to,
+                operator: (p.operator as 'mtn' | 'airtel' | 'zamtel') || 'mtn',
+            });
+            await deps.setSession(to, idleSession());
+            await deps.sendText(to, result.message);
+            return;
+        }
+        if (session.flow === 'swap') {
+            const result = await deps.executeSwap({
+                userId: user.id,
+                amount: Number(p.amount),
+                from: (p.from as BotAsset) || 'usdc',
+                to: (p.to as BotAsset) || 'xlm',
+            });
+            await deps.setSession(to, idleSession());
+            await deps.sendText(to, result.message);
+            return;
+        }
+        if (session.flow === 'claim') {
+            const claimed = await deps.claimPending(user.id);
+            await deps.setSession(to, idleSession());
+            await deps.sendText(
+                to,
+                claimed ? `Claimed ${claimed} transfer${claimed === 1 ? '' : 's'} into your wallet.` : 'No pending transfers to claim.'
+            );
+        }
+    } catch (err) {
+        await deps.setSession(to, idleSession());
+        await deps.sendText(to, err instanceof Error ? err.message : 'Could not complete that payment.');
+    }
+}
+
+async function continueSend(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
+    const params = { ...session.params };
+    if (session.step === 'asset') {
+        const asset = text.toLowerCase().includes('xlm') || text === 'asset_xlm' ? 'xlm' : text.toLowerCase().includes('usdc') || text === 'asset_usdc' ? 'usdc' : null;
+        if (!asset) {
+            await deps.sendButtons(to, 'Send USDC or XLM?', [
+                { id: 'asset_usdc', title: 'USDC' },
+                { id: 'asset_xlm', title: 'XLM' },
+            ]);
+            return;
+        }
+        params.asset = asset;
+        await deps.setSession(to, freshSession('send', 'recipient', params));
+        await deps.sendText(to, `Who should receive the ${asset.toUpperCase()}? Reply with a phone number or Stellar G... address.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'recipient') {
+        if (looksLikeStellarAddress(text)) params.address = text.trim().toUpperCase();
+        else if (text.replace(/\D/g, '').length >= 9) params.phone = text.trim();
+        else {
+            await deps.sendText(to, 'Enter a valid phone number or Stellar address starting with G.');
+            return;
+        }
+        await deps.setSession(to, freshSession('send', 'amount', params));
+        await deps.sendText(to, `How much ${ (params.asset || 'usdc').toUpperCase() }?\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'amount') {
+        const amount = parsePositiveDecimal(text);
+        if (amount == null) {
+            await deps.sendText(to, 'Enter a valid amount.');
+            return;
+        }
+        params.amount = String(amount);
+        const rates = await deps.getRates();
+        const asset = (params.asset as BotAsset) || 'usdc';
+        const zmw = (amount * (asset === 'usdc' ? rates.usdcSell : rates.xlmSell)).toFixed(2);
+        const dest = params.address || params.phone || '';
+        await askPin(
+            deps,
+            to,
+            freshSession('send', 'pin', params),
+            `*Confirm send*\n${formatCryptoAmount(amount, asset)} ${asset.toUpperCase()} → ${dest}\nApprox. ZMW ${zmw}\nNetwork fee is paid in XLM from your wallet.`
+        );
+        return;
+    }
+    if (session.step === 'confirm') {
+        if (/^(yes|confirm|ok|y)$/i.test(text) || text === 'confirm_yes') {
+            await askPin(deps, to, session, 'Enter your WhatsApp PIN to send.');
+            return;
+        }
+    }
+}
+
+async function continueCashout(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
+    const params = { ...session.params };
+    if (session.step === 'amount') {
+        const amount = parsePositiveDecimal(text);
+        if (amount == null) {
+            await deps.sendText(to, 'Enter the USDC or XLM amount to cash out.');
+            return;
+        }
+        params.amount = String(amount);
+        params.asset = params.asset || 'usdc';
+        await deps.setSession(to, freshSession('cashout', 'operator', params));
+        await deps.sendButtons(to, 'Which mobile money network?', [...OPERATOR_BUTTONS]);
+        return;
+    }
+    if (session.step === 'operator') {
+        const op = operatorFromReply(text);
+        if (!op) {
+            await deps.sendButtons(to, 'Pick MTN, Airtel, or Zamtel.', [...OPERATOR_BUTTONS]);
+            return;
+        }
+        params.operator = op;
+        await deps.setSession(to, freshSession('cashout', 'phone', params));
+        await deps.sendText(to, `Mobile money number for the payout? Reply with the number, or *me* to use this WhatsApp number.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'phone') {
+        const phone = /^me$/i.test(text) ? user.phoneNumber || to : text;
+        if (phone.replace(/\D/g, '').length < 9) {
+            await deps.sendText(to, 'Enter a valid mobile money number.');
+            return;
+        }
+        params.phone = phone;
+        const amount = Number(params.amount);
+        const asset = (params.asset as BotAsset) || 'usdc';
+        const zmw = await deps.quoteSellZmw(amount, asset);
+        await askPin(
+            deps,
+            to,
+            freshSession('cashout', 'pin', params),
+            `*Confirm cash out*\n${formatCryptoAmount(amount, asset)} ${asset.toUpperCase()} → ZMW ${zmw.toFixed(2)}\n${params.operator?.toUpperCase()} ${params.phone}`
+        );
+    }
+}
+
+async function continueBuy(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
+    const params = { ...session.params };
+    if (session.step === 'amount') {
+        const amount = parsePositiveDecimal(text.replace(/zmw/i, '').trim());
+        if (amount == null) {
+            await deps.sendText(to, 'Enter the ZMW amount to pay, e.g. 50. Or *10 usdc* to buy 10 USDC.');
+            return;
+        }
+        const wantsUsdc = /usdc/i.test(text);
+        params.asset = wantsUsdc || /xlm/i.test(text) ? (/xlm/i.test(text) ? 'xlm' : 'usdc') : params.asset || 'usdc';
+        if (wantsUsdc || /xlm/i.test(text)) {
+            const zmw = await deps.quoteBuyZmw(amount, params.asset as BotAsset);
+            params.amountZmw = String(Math.ceil(zmw * 100) / 100);
+            params.crypto = String(amount);
+        } else {
+            params.amountZmw = String(amount);
+        }
+        await deps.setSession(to, freshSession('buy', 'operator', params));
+        await deps.sendButtons(to, `Pay ZMW ${params.amountZmw} with which network?`, [...OPERATOR_BUTTONS]);
+        return;
+    }
+    if (session.step === 'operator') {
+        const op = operatorFromReply(text);
+        if (!op) {
+            await deps.sendButtons(to, 'Pick MTN, Airtel, or Zamtel.', [...OPERATOR_BUTTONS]);
+            return;
+        }
+        params.operator = op;
+        await deps.setSession(to, freshSession('buy', 'phone', params));
+        await deps.sendText(to, `Mobile money number to charge? Reply with the number, or *me* for this WhatsApp number.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'phone') {
+        const phone = /^me$/i.test(text) ? user.phoneNumber || to : text;
+        params.phone = phone;
+        await deps.setSession(to, freshSession('buy', 'confirm', params));
+        await deps.sendButtons(
+            to,
+            `*Confirm deposit*\nPay ZMW ${params.amountZmw} from ${params.operator?.toUpperCase()} ${phone}\nYou receive ${(params.asset || 'usdc').toUpperCase()} after approval.`,
+            [
+                { id: 'confirm_yes', title: 'Confirm' },
+                { id: 'cancel', title: 'Cancel' },
+            ]
+        );
+        return;
+    }
+    if (session.step === 'confirm' && (/^(yes|confirm|ok)$/i.test(text) || text === 'confirm_yes')) {
+        try {
+            const result = await deps.executeBuy({
+                userId: user.id,
+                amountZmw: Number(params.amountZmw),
+                phone: params.phone || user.phoneNumber || to,
+                operator: (params.operator as 'mtn' | 'airtel' | 'zamtel') || 'mtn',
+                asset: (params.asset as BotAsset) || 'usdc',
+            });
+            await deps.setSession(to, idleSession());
+            await deps.sendText(to, `${result.message}\nRef: ${result.reference}`);
+        } catch (err) {
+            await deps.setSession(to, idleSession());
+            await deps.sendText(to, err instanceof Error ? err.message : 'Could not start the deposit.');
+        }
+    }
+}
+
+async function continueSwap(deps: WhatsAppBotDeps, to: string, session: WhatsAppSession, text: string): Promise<void> {
+    const params = { ...session.params };
+    if (session.step === 'from') {
+        const from = text.toLowerCase().includes('xlm') || text === 'asset_xlm' ? 'xlm' : text.toLowerCase().includes('usdc') || text === 'asset_usdc' ? 'usdc' : null;
+        if (!from) {
+            await deps.sendButtons(to, 'Swap from USDC or XLM?', [
+                { id: 'asset_usdc', title: 'USDC' },
+                { id: 'asset_xlm', title: 'XLM' },
+            ]);
+            return;
+        }
+        params.from = from;
+        params.to = from === 'usdc' ? 'xlm' : 'usdc';
+        await deps.setSession(to, freshSession('swap', 'amount', params));
+        await deps.sendText(to, `How much ${from.toUpperCase()} should I swap to ${params.to.toUpperCase()}?\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'amount') {
+        const amount = parsePositiveDecimal(text);
+        if (amount == null) {
+            await deps.sendText(to, 'Enter a valid amount.');
+            return;
+        }
+        params.amount = String(amount);
+        const toAmount = await deps.quoteSwap(amount, params.from as BotAsset, params.to as BotAsset);
+        params.toAmount = String(toAmount);
+        await askPin(
+            deps,
+            to,
+            freshSession('swap', 'pin', params),
+            `*Confirm swap*\n${formatCryptoAmount(amount, params.from || 'usdc')} ${(params.from || 'usdc').toUpperCase()} → ~${formatCryptoAmount(toAmount, params.to || 'xlm')} ${(params.to || 'xlm').toUpperCase()}`
+        );
+    }
+}
+
+async function continueOnboard(deps: WhatsAppBotDeps, to: string, session: WhatsAppSession, text: string): Promise<void> {
+    const params = { ...session.params };
+    if (session.step === 'name') {
+        if (text.trim().length < 2) {
+            await deps.sendText(to, 'Please send your full name.');
+            return;
+        }
+        params.name = text.trim().slice(0, 80);
+        await deps.setSession(to, freshSession('onboard', 'email', params));
+        await deps.sendText(to, `Thanks ${params.name.split(' ')[0]}. What email should we use for your Stepay account?\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'email') {
+        if (!text.includes('@')) {
+            await deps.sendText(to, 'Enter a valid email address.');
+            return;
+        }
+        const allowed = await deps.canSignupEmail(text.trim());
+        if (!allowed) {
+            await deps.setSession(to, idleSession());
+            await deps.sendText(
+                to,
+                `Stepay is in closed beta. Join the waitlist or use your invite email at ${publicSignupUrl()}.`
+            );
+            return;
+        }
+        params.email = text.trim();
+        const started = await deps.startSignupOtp(params.email);
+        params.signupId = started.signupId;
+        await deps.setSession(to, freshSession('onboard', 'otp', params));
+        await deps.sendText(to, `I sent a 6-digit code to ${params.email}. Reply with that code.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'otp') {
+        try {
+            await deps.verifySignupOtp(params.signupId || '', text);
+        } catch (err) {
+            await deps.sendText(to, err instanceof Error ? err.message : 'Incorrect code.');
+            return;
+        }
+        await deps.setSession(to, freshSession('onboard', 'pin', params));
+        await deps.sendText(to, `Email verified. Choose a 4–6 digit WhatsApp PIN. I will not repeat it.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (session.step === 'pin') {
+        const pin = normalizeWhatsAppPin(text);
+        if (!pin) {
+            await deps.sendText(to, 'PIN must be 4–6 digits.');
+            return;
+        }
+        params.pinSet = '1';
+        await deps.setSession(to, freshSession('onboard', 'pin_confirm', { ...params, pin }));
+        await deps.sendText(to, 'Enter the same PIN again to confirm.');
+        return;
+    }
+    if (session.step === 'pin_confirm') {
+        if (text.trim() !== params.pin) {
+            await deps.setSession(to, freshSession('onboard', 'pin', { name: params.name, email: params.email, signupId: params.signupId }));
+            await deps.sendText(to, 'PINs did not match. Choose a 4–6 digit PIN again.');
+            return;
+        }
+        try {
+            const created = await deps.createAccount({
+                phone: to,
+                fullName: params.name || 'Stepay user',
+                email: params.email || '',
+                pin: params.pin || '',
+            });
+            await deps.setSession(to, idleSession());
+            const claimed =
+                created.claimed > 0
+                    ? `\nClaimed ${created.claimed} pending transfer${created.claimed === 1 ? '' : 's'} into your new wallet.`
+                    : '';
+            await deps.sendText(to, `Your Stepay wallet is ready.${claimed}\nSend *menu* to get started.`);
+        } catch (err) {
+            await deps.setSession(to, idleSession());
+            await deps.sendText(to, err instanceof Error ? err.message : 'Could not create the account.');
+        }
+    }
+}
+
+async function continuePinFlow(deps: WhatsAppBotDeps, to: string, user: BotUser, session: WhatsAppSession, text: string): Promise<void> {
+    if (session.step === 'set' || session.step === 'new') {
+        const pin = normalizeWhatsAppPin(text);
+        if (!pin) {
+            await deps.sendText(to, 'PIN must be 4–6 digits.');
+            return;
+        }
+        await deps.setSession(to, freshSession('pin', 'confirm_new', { pin }));
+        await deps.sendText(to, 'Enter the same PIN again.');
+        return;
+    }
+    if (session.step === 'confirm_new') {
+        if (text.trim() !== session.params.pin) {
+            await deps.setSession(to, freshSession('pin', 'new'));
+            await deps.sendText(to, 'PINs did not match. Enter a new 4–6 digit PIN.');
+            return;
+        }
+        await deps.setPin(user.id, session.params.pin || '');
+        await deps.setSession(to, idleSession());
+        await deps.sendText(to, 'WhatsApp PIN saved. You can send, cash out, and swap from this chat.');
+        return;
+    }
+    if (session.step === 'current') {
+        const pin = normalizeWhatsAppPin(text);
+        if (!pin) {
+            await deps.sendText(to, 'Enter your current 4–6 digit PIN.');
+            return;
+        }
+        const check = await deps.verifyPin(user.id, pin);
+        if (!check.ok) {
+            await handlePinFailure(deps, to, check);
+            return;
+        }
+        await deps.setSession(to, freshSession('pin', 'new'));
+        await deps.sendText(to, 'Enter a new 4–6 digit PIN.');
+    }
+}
+
+async function handleRegistered(
+    deps: WhatsAppBotDeps,
+    to: string,
+    user: BotUser,
+    text: string,
+    session: WhatsAppSession
 ): Promise<void> {
     if (user.suspended) {
         await deps.sendText(to, 'This Stepay account is suspended. Contact support if you need help.');
         return;
     }
 
-    switch (cmd.name) {
-        case 'menu': {
-            await deps.setSession(to, 'idle');
-            await sendMenu(deps, to, user);
+    if (isCancelText(text) || text === 'cancel') {
+        await deps.setSession(to, idleSession());
+        await sendMenu(deps, to, user);
+        return;
+    }
+
+    if (session.flow !== 'idle') {
+        if (session.step === 'pin' && (session.flow === 'send' || session.flow === 'cashout' || session.flow === 'swap' || session.flow === 'claim')) {
+            const pin = normalizeWhatsAppPin(text);
+            if (!pin) {
+                await deps.sendText(to, 'Enter your 4–6 digit WhatsApp PIN.');
+                return;
+            }
+            const check = await deps.verifyPin(user.id, pin);
+            if (!check.ok) {
+                await handlePinFailure(deps, to, check);
+                return;
+            }
+            await executeConfirmed(deps, to, user, session);
             return;
         }
-        case 'balance': {
-            await deps.setSession(to, 'idle');
+        if (session.flow === 'send') return continueSend(deps, to, user, session, text);
+        if (session.flow === 'cashout') return continueCashout(deps, to, user, session, text);
+        if (session.flow === 'buy') return continueBuy(deps, to, user, session, text);
+        if (session.flow === 'swap') return continueSwap(deps, to, session, text);
+        if (session.flow === 'pin') return continuePinFlow(deps, to, user, session, text);
+        if (session.flow === 'enable_sign' && session.step === 'password') {
             try {
-                const bal = await deps.getBalances(user.walletPublic);
-                await deps.sendText(
-                    to,
-                    [
-                        `*${firstName(user)}'s Stepay wallet*`,
-                        `USDC: ${formatCryptoAmount(Number(bal.usdc), 'usdc')}  (~ZMW ${bal.usdcZmw})`,
-                        `XLM: ${formatCryptoAmount(Number(bal.xlm), 'xlm')}  (~ZMW ${bal.xlmZmw})`,
-                        `Approx. total: ZMW ${bal.zmwTotal}`,
-                    ].join('\n')
-                );
-            } catch {
-                await deps.sendText(to, 'I could not load live balances just now. Try again in a moment.');
+                await deps.enableSigningWithPassword(user.id, text);
+                await deps.setSession(to, idleSession());
+                await deps.sendText(to, 'WhatsApp signing is enabled. Send *menu* and try the payment again.');
+            } catch (err) {
+                await deps.sendText(to, err instanceof Error ? err.message : 'Could not unlock the wallet.');
             }
             return;
         }
+        if (session.flow === 'request') {
+            const cmd = parseWhatsAppCommand(text.startsWith('request') ? text : `request ${text}`);
+            await startRequest(deps, to, user, cmd);
+            return;
+        }
+    }
+
+    const cmd = parseWhatsAppCommand(text);
+    await startCommand(deps, to, user, cmd);
+}
+
+async function startRequest(deps: WhatsAppBotDeps, to: string, user: BotUser, cmd: ParsedBotCommand): Promise<void> {
+    const asset = cmd.asset ?? 'usdc';
+    if (cmd.amount == null || !cmd.phone) {
+        await deps.setSession(to, freshSession('request', 'details'));
+        await deps.sendText(to, `Reply with amount and phone, e.g. *10 0971234567 lunch*.\n${CANCEL_HINT}`);
+        return;
+    }
+    if (asset === 'usdc' && cmd.amount < 1) {
+        await deps.sendText(to, 'Minimum request is 1 USDC.');
+        return;
+    }
+    const created = await deps.createMoneyRequest({
+        requesterId: user.id,
+        amount: cmd.amount,
+        asset,
+        payerPhone: isValidZambianPhone(cmd.phone) ? cmd.phone : undefined,
+        note: cmd.note,
+    });
+    await deps.setSession(to, idleSession());
+    await deps.sendText(to, `Request created for ${formatCryptoAmount(cmd.amount, asset)} ${asset.toUpperCase()}.\n${created.payUrl}`);
+}
+
+async function startCommand(deps: WhatsAppBotDeps, to: string, user: BotUser, cmd: ParsedBotCommand): Promise<void> {
+    switch (cmd.name) {
+        case 'menu':
+        case 'cancel':
+            await deps.setSession(to, idleSession());
+            await sendMenu(deps, to, user);
+            return;
+        case 'balance': {
+            const bal = await deps.getBalances(user.walletPublic);
+            await deps.sendText(
+                to,
+                [
+                    `*${firstName(user)}'s Stepay wallet*`,
+                    `USDC: ${formatCryptoAmount(Number(bal.usdc), 'usdc')}  (~ZMW ${bal.usdcZmw})`,
+                    `XLM: ${formatCryptoAmount(Number(bal.xlm), 'xlm')}  (~ZMW ${bal.xlmZmw})`,
+                    `Approx. total: ZMW ${bal.zmwTotal}`,
+                ].join('\n')
+            );
+            return;
+        }
         case 'history': {
-            await deps.setSession(to, 'idle');
             const txs = await deps.getRecentTransactions(user.id, 5);
             if (!txs.length) {
                 await deps.sendText(to, 'No transactions yet. Send *receive* to share your pay link.');
                 return;
             }
-            await deps.sendText(
-                to,
-                ['*Recent activity*', ...txs.map((tx) => formatHistoryLine(tx)), '', `Full history: ${appOrigin()}/dashboard/transactions`].join(
-                    '\n'
-                )
-            );
+            await deps.sendText(to, ['*Recent activity*', ...txs.map((tx) => formatHistoryLine(tx))].join('\n'));
             return;
         }
         case 'receive': {
-            await deps.setSession(to, 'idle');
             const link = await deps.getPayLink(user.id);
-            const wallet = link.walletPublic || user.walletPublic;
             await deps.sendText(
                 to,
-                [
-                    '*Receive on Stepay*',
-                    `Pay link: ${link.payUrl}`,
-                    wallet ? `Stellar address: ${wallet}` : null,
-                    '',
-                    'Share the pay link so anyone can pay you in USDC.',
-                ]
-                    .filter(Boolean)
-                    .join('\n')
+                `*Receive on Stepay*\nPay link: ${link.payUrl}\nStellar address: ${link.walletPublic || user.walletPublic}`
             );
             return;
         }
         case 'rates': {
-            await deps.setSession(to, 'idle');
-            try {
-                const rates = await deps.getRates();
-                await deps.sendText(
-                    to,
-                    [
-                        '*Stepay rates (ZMW)*',
-                        `USDC buy: ${rates.usdcBuy.toFixed(4)}  ·  sell: ${rates.usdcSell.toFixed(4)}`,
-                        `XLM buy: ${rates.xlmBuy.toFixed(4)}  ·  sell: ${rates.xlmSell.toFixed(4)}`,
-                        '',
-                        'Buy = ZMW you pay to get crypto. Sell = ZMW you receive when cashing out.',
-                    ].join('\n')
-                );
-            } catch {
-                await deps.sendText(to, 'Rates are unavailable right now. Try again shortly.');
-            }
-            return;
-        }
-        case 'request': {
-            const asset = cmd.asset ?? 'usdc';
-            if (cmd.amount == null || !cmd.phone) {
-                await deps.setSession(to, 'awaiting_request');
-                await deps.sendText(
-                    to,
-                    `To request money, reply with the amount and phone number.\nExample: *request 10 0971234567 lunch*\n\n${SESSION_TTL_NOTE}\nOr open: ${requestDeepLink({ amount: cmd.amount, phone: cmd.phone, note: cmd.note, asset })}`
-                );
-                return;
-            }
-            if (asset === 'usdc' && cmd.amount < 1) {
-                await deps.sendText(to, 'Minimum request is 1 USDC.');
-                return;
-            }
-            if (asset === 'xlm' && cmd.amount < 0.1) {
-                await deps.sendText(to, 'Minimum request is 0.1 XLM.');
-                return;
-            }
-            try {
-                const payerPhone = isValidZambianPhone(cmd.phone) ? cmd.phone : undefined;
-                const created = await deps.createMoneyRequest({
-                    requesterId: user.id,
-                    amount: cmd.amount,
-                    asset,
-                    payerPhone,
-                    note: cmd.note,
-                });
-                await deps.setSession(to, 'idle');
-                const extra = payerPhone
-                    ? 'I also notified that number if they are reachable.'
-                    : 'Share this link with the payer.';
-                await deps.sendText(
-                    to,
-                    `Request created for ${formatCryptoAmount(cmd.amount, asset)} ${asset.toUpperCase()}.\n${created.payUrl}\n\n${extra}`
-                );
-            } catch {
-                await deps.sendText(
-                    to,
-                    `I could not create that request here. Open Stepay to finish it:\n${requestDeepLink({
-                        amount: cmd.amount,
-                        phone: cmd.phone,
-                        note: cmd.note,
-                        asset,
-                    })}`
-                );
-            }
-            return;
-        }
-        case 'send': {
-            const asset = cmd.asset ?? 'usdc';
-            if (cmd.amount == null || !cmd.phone) {
-                await deps.setSession(to, 'awaiting_send');
-                await deps.sendText(
-                    to,
-                    `Stepay never signs payments from WhatsApp. Reply with amount and phone, e.g. *send 10 0971234567*, then open the app to review and sign with your passkey.\n\n${SESSION_TTL_NOTE}\n${sendDeepLink({ amount: cmd.amount, phone: cmd.phone, asset })}`
-                );
-                return;
-            }
-            await deps.setSession(to, 'idle');
+            const rates = await deps.getRates();
             await deps.sendText(
                 to,
-                `Review and sign this send in Stepay (your wallet keys stay on your device):\n${sendDeepLink({
-                    amount: cmd.amount,
-                    phone: cmd.phone,
-                    asset,
-                })}`
+                `*Stepay rates (ZMW)*\nUSDC buy: ${rates.usdcBuy.toFixed(4)}  ·  sell: ${rates.usdcSell.toFixed(4)}\nXLM buy: ${rates.xlmBuy.toFixed(4)}  ·  sell: ${rates.xlmSell.toFixed(4)}`
             );
+            return;
+        }
+        case 'request':
+            await startRequest(deps, to, user, cmd);
+            return;
+        case 'send': {
+            if (!(await requirePinReady(deps, to, user))) return;
+            const params: Record<string, string> = {};
+            if (cmd.asset) params.asset = cmd.asset;
+            if (cmd.amount != null) params.amount = String(cmd.amount);
+            if (cmd.phone) params.phone = cmd.phone;
+            if (cmd.address) params.address = cmd.address;
+            if (!params.asset && params.amount && (params.phone || params.address)) params.asset = 'usdc';
+            if (!params.asset) {
+                await deps.setSession(to, freshSession('send', 'asset', params));
+                await deps.sendButtons(to, 'Send USDC or XLM?', [
+                    { id: 'asset_usdc', title: 'USDC' },
+                    { id: 'asset_xlm', title: 'XLM' },
+                ]);
+                return;
+            }
+            if (!params.phone && !params.address) {
+                await deps.setSession(to, freshSession('send', 'recipient', params));
+                await deps.sendText(to, 'Who should receive it? Phone number or Stellar G... address.');
+                return;
+            }
+            if (!params.amount) {
+                await deps.setSession(to, freshSession('send', 'amount', params));
+                await deps.sendText(to, `How much ${params.asset.toUpperCase()}?`);
+                return;
+            }
+            await continueSend(deps, to, user, freshSession('send', 'amount', { ...params, amount: '' }), params.amount);
             return;
         }
         case 'cashout': {
-            const asset = cmd.asset ?? 'usdc';
-            if (cmd.amount == null) {
-                await deps.setSession(to, 'awaiting_cashout');
-                await deps.sendText(
-                    to,
-                    `Cash out is signed in the Stepay app. Reply with an amount, e.g. *cashout 20*, or open:\n${cashoutDeepLink({ asset })}\n\n${SESSION_TTL_NOTE}`
-                );
+            if (!(await requirePinReady(deps, to, user))) return;
+            const params: Record<string, string> = { asset: cmd.asset || 'usdc' };
+            if (cmd.amount != null) {
+                await continueCashout(deps, to, user, freshSession('cashout', 'amount', params), String(cmd.amount));
                 return;
             }
-            await deps.setSession(to, 'idle');
-            await deps.sendText(
+            await deps.setSession(to, freshSession('cashout', 'amount', params));
+            await deps.sendText(to, `How much ${params.asset.toUpperCase()} do you want to cash out?\n${CANCEL_HINT}`);
+            return;
+        }
+        case 'buy': {
+            const params: Record<string, string> = { asset: cmd.asset || 'usdc' };
+            if (cmd.amount != null) {
+                await continueBuy(deps, to, user, freshSession('buy', 'amount', params), `${cmd.amount}${cmd.asset ? ` ${cmd.asset}` : ''}`);
+                return;
+            }
+            await deps.setSession(to, freshSession('buy', 'amount', params));
+            await deps.sendText(to, `How much do you want to deposit? Reply with ZMW (e.g. 50) or *10 usdc*.\n${CANCEL_HINT}`);
+            return;
+        }
+        case 'swap': {
+            if (!(await requirePinReady(deps, to, user))) return;
+            if (cmd.fromAsset && cmd.amount != null) {
+                const params = { from: cmd.fromAsset, to: cmd.fromAsset === 'usdc' ? 'xlm' : 'usdc' };
+                await continueSwap(deps, to, freshSession('swap', 'amount', params), String(cmd.amount));
+                return;
+            }
+            await deps.setSession(to, freshSession('swap', 'from'));
+            await deps.sendButtons(to, 'Swap from USDC or XLM?', [
+                { id: 'asset_usdc', title: 'USDC' },
+                { id: 'asset_xlm', title: 'XLM' },
+            ]);
+            return;
+        }
+        case 'claim': {
+            const claims = await deps.findPendingClaims(to);
+            if (!claims.length) {
+                await deps.sendText(to, 'No pending transfers for this number.');
+                return;
+            }
+            if (!(await requirePinReady(deps, to, user))) return;
+            await askPin(
+                deps,
                 to,
-                `Review and sign this cash out in Stepay:\n${cashoutDeepLink({ amount: cmd.amount, asset })}`
+                freshSession('claim', 'pin'),
+                `Claim ${claims.length} pending transfer${claims.length === 1 ? '' : 's'} into your wallet?`
             );
             return;
         }
-        default: {
-            await deps.sendText(
-                to,
-                `I didn't catch that. Send *menu* for options, or try *balance*, *history*, *receive*, *rates*, *request*, *send*, or *cashout*.`
-            );
+        case 'pin': {
+            if (user.hasPin) {
+                await deps.setSession(to, freshSession('pin', 'current'));
+                await deps.sendText(to, `Enter your current WhatsApp PIN to change it.\n${CANCEL_HINT}`);
+            } else {
+                await deps.setSession(to, freshSession('pin', 'set'));
+                await deps.sendText(to, `Choose a 4–6 digit WhatsApp PIN. I will not repeat it.\n${CANCEL_HINT}`);
+            }
+            return;
         }
+        default:
+            await deps.sendText(to, 'Send *menu* for options: balance, send, buy, cashout, swap, request, receive, claim, pin.');
     }
+}
+
+async function handleUnregistered(deps: WhatsAppBotDeps, to: string, text: string, session: WhatsAppSession): Promise<void> {
+    if (isCancelText(text)) {
+        await deps.setSession(to, idleSession());
+    }
+    if (session.flow === 'onboard' && !isCancelText(text)) {
+        await continueOnboard(deps, to, session, text);
+        return;
+    }
+
+    const cmd = parseWhatsAppCommand(text);
+    const claims = await deps.findPendingClaims(to);
+    if (cmd.name === 'start' || text === 'menu_start') {
+        await deps.setSession(to, freshSession('onboard', 'name'));
+        await deps.sendText(to, `Let's create your Stepay wallet. What is your full name?\n${CANCEL_HINT}`);
+        return;
+    }
+
+    const claimLines = claims
+        .slice(0, 5)
+        .map((c) => `• ${(c.senderName || 'Someone').trim()} sent ${formatCryptoAmount(c.amount, c.asset)} ${c.asset.toUpperCase()}`)
+        .join('\n');
+
+    const intro = claims.length
+        ? `You have money waiting on Stepay:\n${claimLines}\n\nSign up in this chat and I will claim it for you.`
+        : `Hi — Stepay is a stablecoin wallet for USDC on Stellar, with mobile money in Zambia.`;
+
+    await deps.sendButtons(to, `${intro}\n\nTap Sign up to create your wallet here.`, [
+        { id: 'menu_start', title: 'Sign up' },
+        { id: 'menu_help', title: 'Help' },
+    ]);
 }
 
 export async function handleWhatsAppInboundMessage(
@@ -373,21 +882,18 @@ export async function handleWhatsAppInboundMessage(
     }
 
     try {
+        const session = await deps.getSession(from);
         const user = await deps.findUserByPhone(from);
         if (!user) {
-            const claims = await deps.findPendingClaims(from);
-            await handleUnregistered(deps, from, claims);
+            await handleUnregistered(deps, from, text, session);
             return 'handled';
         }
-
-        const session = await deps.getSession(from);
-        const cmd = parseWhatsAppCommand(text, session);
-        await handleRegisteredCommand(deps, from, user, cmd);
+        await handleRegistered(deps, from, user, text, session);
         return 'handled';
     } catch (err) {
         console.error('[whatsapp-bot] handler error:', err instanceof Error ? err.message : 'unknown');
         try {
-            await deps.sendText(from, 'Something went wrong. Please try again, or open https://stepay.pro');
+            await deps.sendText(from, 'Something went wrong. Please try again, or send *menu*.');
         } catch {
             // ignore
         }

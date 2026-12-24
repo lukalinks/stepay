@@ -3,9 +3,20 @@ import { createMoneyRequest } from '@/lib/money-requests';
 import { getOrCreatePayLink } from '@/lib/pay-links';
 import { isValidZambianPhone, normalizeZambianPhone } from '@/lib/phone';
 import { checkRateLimit } from '@/lib/rate-limit';
-import { getRates } from '@/lib/rates';
+import { cryptoToZmw, cryptoToZmwForBuy, getFees, getRates, swapQuote } from '@/lib/rates';
 import { StellarService } from '@/lib/stellar';
-import type { BotSessionState, BotUser, PendingClaim, WhatsAppBotDeps } from '@/lib/whatsapp-bot';
+import { executeSend } from '@/lib/operations/send';
+import { executeSell } from '@/lib/operations/sell';
+import { executeSwap } from '@/lib/operations/swap';
+import { autoClaimPendingForUser } from '@/lib/phone-pay';
+import { canSignupWithEmail } from '@/lib/access-control';
+import { createSignupVerification } from '@/lib/signup-verify';
+import { deliverConfirmCode } from '@/lib/confirm-delivery';
+import { createWhatsAppBuy } from '@/lib/whatsapp-buy';
+import { createWhatsAppUser, enableWhatsAppSigningWithPassword, userCanWhatsAppSign, userHasCloudBackup } from '@/lib/whatsapp-account';
+import { setWhatsAppPin, verifyWhatsAppPin } from '@/lib/whatsapp-pin';
+import { idleSession, parseSessionPayload, type WhatsAppSession } from '@/lib/whatsapp-session';
+import type { BotUser, PendingClaim, WhatsAppBotDeps } from '@/lib/whatsapp-bot';
 import {
     markWhatsAppMessageRead,
     sendWhatsAppInteractiveButtons,
@@ -14,13 +25,15 @@ import {
     toWhatsAppRecipient,
 } from '@/lib/whatsapp';
 
-const SESSION_TTL_MS = 15 * 60 * 1000;
-
 function phoneLookupKeys(fromPhone: string): { digits: string; zambian: string | null; last9: string | null } {
     const digits = toWhatsAppRecipient(fromPhone) || fromPhone.replace(/\D/g, '');
     const zambian = isValidZambianPhone(fromPhone) || isValidZambianPhone(digits) ? normalizeZambianPhone(fromPhone) : null;
     const last9 = zambian ? zambian.slice(-9) : null;
     return { digits, zambian, last9 };
+}
+
+function waRequest(): Request {
+    return new Request('https://stepay.pro/api/hooks/whatsapp');
 }
 
 async function findUserByPhone(fromPhone: string): Promise<BotUser | null> {
@@ -29,7 +42,8 @@ async function findUserByPhone(fromPhone: string): Promise<BotUser | null> {
 
     const rows = zambian && last9
         ? await sql`
-            SELECT id, full_name, wallet_public, phone_number, country_code, suspended
+            SELECT id, full_name, wallet_public, phone_number, country_code, suspended,
+                   whatsapp_pin_hash, wallet_secret, wallet_secret_enc, wallet_backup_enc
             FROM users
             WHERE phone_normalized = ${digits}
                OR phone_normalized = ${zambian}
@@ -42,30 +56,25 @@ async function findUserByPhone(fromPhone: string): Promise<BotUser | null> {
             LIMIT 1
         `
         : await sql`
-            SELECT id, full_name, wallet_public, phone_number, country_code, suspended
+            SELECT id, full_name, wallet_public, phone_number, country_code, suspended,
+                   whatsapp_pin_hash, wallet_secret, wallet_secret_enc, wallet_backup_enc
             FROM users
             WHERE phone_normalized = ${digits}
                OR regexp_replace(coalesce(phone_number, ''), '\\D', '', 'g') = ${digits}
             LIMIT 1
         `;
-    const row = rows[0] as
-        | {
-              id: string;
-              full_name?: string | null;
-              wallet_public: string;
-              phone_number?: string | null;
-              country_code?: string | null;
-              suspended?: boolean | null;
-          }
-        | undefined;
+    const row = rows[0] as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
         id: String(row.id),
-        fullName: row.full_name ?? null,
+        fullName: (row.full_name as string | null) ?? null,
         walletPublic: String(row.wallet_public || ''),
-        phoneNumber: row.phone_number ?? null,
-        countryCode: row.country_code ?? null,
+        phoneNumber: (row.phone_number as string | null) ?? null,
+        countryCode: (row.country_code as string | null) ?? null,
         suspended: Boolean(row.suspended),
+        hasPin: Boolean(String(row.whatsapp_pin_hash || '').trim()),
+        canSign: Boolean(String(row.wallet_secret_enc || '').trim() || String(row.wallet_secret || '').trim()),
+        hasBackup: Boolean(String(row.wallet_backup_enc || '').trim()),
     };
 }
 
@@ -108,39 +117,34 @@ async function claimMessageId(messageId: string, fromPhone: string): Promise<boo
         return inserted.length > 0;
     } catch (err) {
         console.error('[whatsapp-bot] dedupe insert failed:', err instanceof Error ? err.message : 'unknown');
-        // Webhook always ACKs 200, so fail open: a DB blip must not swallow the user's message.
         return true;
     }
 }
 
-async function getSession(phone: string): Promise<BotSessionState> {
+async function getSession(phone: string): Promise<WhatsAppSession> {
     try {
         const rows = await sql`
-            SELECT state, updated_at FROM whatsapp_bot_sessions WHERE phone = ${phone} LIMIT 1
+            SELECT state, payload_json, updated_at FROM whatsapp_bot_sessions WHERE phone = ${phone} LIMIT 1
         `;
-        const row = rows[0] as { state?: string; updated_at?: string | Date } | undefined;
-        if (!row?.state) return 'idle';
-        const updated = row.updated_at ? new Date(row.updated_at).getTime() : 0;
-        if (!updated || Date.now() - updated > SESSION_TTL_MS) return 'idle';
-        if (row.state === 'awaiting_request' || row.state === 'awaiting_send' || row.state === 'awaiting_cashout') {
-            return row.state;
-        }
-        return 'idle';
+        const row = rows[0] as { state?: string; payload_json?: string | null; updated_at?: string | Date } | undefined;
+        if (!row) return idleSession();
+        return parseSessionPayload(row.state, row.payload_json, row.updated_at);
     } catch {
-        return 'idle';
+        return idleSession();
     }
 }
 
-async function setSession(phone: string, state: BotSessionState): Promise<void> {
+async function setSession(phone: string, session: WhatsAppSession): Promise<void> {
     try {
-        if (state === 'idle') {
+        if (session.flow === 'idle') {
             await sql`DELETE FROM whatsapp_bot_sessions WHERE phone = ${phone}`;
             return;
         }
+        const payload = JSON.stringify(session);
         await sql`
-            INSERT INTO whatsapp_bot_sessions (phone, state, updated_at)
-            VALUES (${phone}, ${state}, NOW())
-            ON CONFLICT (phone) DO UPDATE SET state = ${state}, updated_at = NOW()
+            INSERT INTO whatsapp_bot_sessions (phone, state, payload_json, updated_at)
+            VALUES (${phone}, ${session.flow}, ${payload}, NOW())
+            ON CONFLICT (phone) DO UPDATE SET state = ${session.flow}, payload_json = ${payload}, updated_at = NOW()
         `;
     } catch (err) {
         console.error('[whatsapp-bot] session write failed:', err instanceof Error ? err.message : 'unknown');
@@ -176,7 +180,7 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
                 ORDER BY created_at DESC
                 LIMIT ${limit}
             `;
-            return (rows as Array<Record<string, unknown>>).map((tx) => ({
+            return (rows as unknown as Array<Record<string, unknown>>).map((tx) => ({
                 type: String(tx.type || ''),
                 asset: tx.asset ? String(tx.asset) : 'xlm',
                 amount: Number(tx.amount_xlm) || 0,
@@ -197,6 +201,18 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
                 xlmSell: rates.xlm_sell,
             };
         },
+        async quoteSellZmw(amount, asset) {
+            const [rates, fees] = await Promise.all([getRates(), getFees()]);
+            return cryptoToZmw(amount, asset, rates, fees);
+        },
+        async quoteSwap(amount, from, to) {
+            const [rates, fees] = await Promise.all([getRates(), getFees()]);
+            return swapQuote(amount, from, to, rates, fees).toAmount;
+        },
+        async quoteBuyZmw(amountCrypto, asset) {
+            const [rates, fees] = await Promise.all([getRates(), getFees()]);
+            return cryptoToZmwForBuy(amountCrypto, asset, rates, fees);
+        },
         async createMoneyRequest(opts) {
             const result = await createMoneyRequest(opts);
             return { payUrl: result.payUrl };
@@ -209,11 +225,78 @@ export function createProductionWhatsAppBotDeps(): WhatsAppBotDeps {
         markRead: (messageId) => markWhatsAppMessageRead(messageId),
         async checkRateLimit(phone: string) {
             try {
-                const result = await checkRateLimit(`whatsapp-bot:${phone}`, 20, 60_000);
+                const result = await checkRateLimit(`whatsapp-bot:${phone}`, 30, 60_000);
                 return result.ok;
             } catch {
                 return true;
             }
         },
+        setPin: (userId, pin) => setWhatsAppPin(userId, pin),
+        verifyPin: (userId, pin) => verifyWhatsAppPin(userId, pin),
+        enableSigningWithPassword: (userId, password) => enableWhatsAppSigningWithPassword(userId, password),
+        async executeSend(opts) {
+            const payload = opts.address
+                ? { mode: 'address' as const, to: opts.address, amount: opts.amount, asset: opts.asset }
+                : { mode: 'phone' as const, phone: opts.phone, amount: opts.amount, asset: opts.asset };
+            return executeSend(opts.userId, payload, { intentId: `wa-${Date.now()}`, request: waRequest() });
+        },
+        async executeCashout(opts) {
+            const result = await executeSell(
+                opts.userId,
+                { amount: opts.amount, asset: opts.asset, phone: opts.phone, operator: opts.operator },
+                { intentId: `wa-${Date.now()}`, request: waRequest() }
+            );
+            return { message: result.message, txHash: result.txHash };
+        },
+        async executeSwap(opts) {
+            const result = await executeSwap(
+                opts.userId,
+                { from: opts.from, to: opts.to, amount: opts.amount },
+                { intentId: `wa-${Date.now()}`, request: waRequest() }
+            );
+            const message =
+                result && typeof result === 'object' && 'message' in result
+                    ? String((result as { message?: string }).message || 'Swap complete.')
+                    : 'Swap complete.';
+            const txHash =
+                result && typeof result === 'object' && 'txHash' in result
+                    ? String((result as { txHash?: string }).txHash || '')
+                    : undefined;
+            return { message, txHash };
+        },
+        async executeBuy(opts) {
+            const result = await createWhatsAppBuy(opts);
+            return { message: result.message, reference: result.reference };
+        },
+        claimPending: (userId) => autoClaimPendingForUser(userId),
+        async startSignupOtp(email) {
+            const { signupId, confirmCode } = await createSignupVerification(email, `Wa${Date.now()}!pinxx`, 'ZM');
+            await deliverConfirmCode(email, confirmCode, 'signup');
+            return { signupId };
+        },
+        async verifySignupOtp(signupId, code) {
+            // OTP is consumed later when the wallet public key exists; stash by verifying hash only.
+            const rows = await sql`SELECT confirm_code_hash, expires_at, attempts FROM signup_verifications WHERE id = ${signupId} LIMIT 1`;
+            const row = rows[0] as { confirm_code_hash?: string; expires_at?: string; attempts?: number } | undefined;
+            if (!row) throw new Error('Verification request not found. Start signup again.');
+            if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+                throw new Error('Verification code expired. Send *start* to try again.');
+            }
+            const { hashConfirmCode } = await import('@/lib/wallet-crypto');
+            const [salt, expected] = String(row.confirm_code_hash || '').split('|');
+            const normalized = code.replace(/\D/g, '');
+            if (!salt || !expected || hashConfirmCode(normalized, salt) !== expected) {
+                throw new Error('Incorrect verification code.');
+            }
+        },
+        async createAccount(opts) {
+            return createWhatsAppUser(opts);
+        },
+        async canSignupEmail(email) {
+            const access = await canSignupWithEmail(email);
+            return access.allowed;
+        },
     };
 }
+
+export { userCanWhatsAppSign, userHasCloudBackup };
